@@ -60,3 +60,107 @@ jobs:
             pcsx-rearmed/eboot.bin
           if-no-files-found: error
           retention-days: 14
+
+  publish-nightly:
+    needs: build-vita
+    if: github.repository == 'Rinnegatamante/PCSX_AwO' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-vita-nightly
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out release history
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare Nightly release notes
+        id: nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          master_head=$(git ls-remote --exit-code origin "$GITHUB_REF" | cut -f1)
+          if [[ "$master_head" != "$GITHUB_SHA" ]]; then
+            echo "Skipping Nightly for $GITHUB_SHA because master has advanced to $master_head."
+            exit 0
+          fi
+
+          nightly_dir="$RUNNER_TEMP/pcsx-nightly"
+          mkdir -p "$nightly_dir"
+          previous_sha=$(git rev-parse --verify --quiet 'refs/tags/Nightly^{commit}' || true)
+          body=""
+          if [[ "$previous_sha" == "$GITHUB_SHA" ]]; then
+            body=$(gh release view Nightly --json body --jq .body || true)
+          fi
+
+          if [[ -z "$body" ]]; then
+            range=HEAD
+            if [[ -n "$previous_sha" && "$previous_sha" != "$GITHUB_SHA" ]] &&
+                git merge-base --is-ancestor "$previous_sha" HEAD; then
+              range="$previous_sha..HEAD"
+            fi
+            changes=$(git log -n 20 --format='- %s' "$range")
+            body=$(printf 'Changes:\n\n%s' "$changes")
+          fi
+
+          printf '%s\n' "$body" > "$nightly_dir/changelog.md"
+          echo "NIGHTLY_DIR=$nightly_dir" >> "$GITHUB_ENV"
+          echo "name=Nightly $(git show -s --format=%cs HEAD) - $(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Download built Vita VPK
+        if: steps.nightly.outputs.name != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: pcsx-awo-vita
+          path: ${{ env.NIGHTLY_DIR }}
+
+      - name: Package Vita data files
+        if: steps.nightly.outputs.name != ''
+        working-directory: ${{ env.NIGHTLY_DIR }}
+        run: |
+          # The v.0.5.1 data asset supplies the cover PSARC, menu background and shader cache.
+          curl --fail --silent --show-error --location --retry 3 --output data-v0.5.1.zip \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v.0.5.1/pcsx-awo.zip"
+          echo 'e2847825a5628f9ca720fd943c06ea660d0eb10d0b6a334f74fcfbd6c5f32aa2  data-v0.5.1.zip' | sha256sum --check
+          python3 -m zipfile -e data-v0.5.1.zip .
+          python3 -m zipfile -c pcsx-awo.zip pcsx-awo
+
+      - name: Publish Nightly release
+        if: steps.nightly.outputs.name != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: Nightly
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.nightly.outputs.name }}
+          body_path: ${{ env.NIGHTLY_DIR }}/changelog.md
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.NIGHTLY_DIR }}/pcsx-awo.vpk
+            ${{ env.NIGHTLY_DIR }}/pcsx-awo.zip
+
+      - name: Update Nightly tag
+        if: steps.nightly.outputs.name != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/Nightly" \
+            -f sha="$GITHUB_SHA" -F force=true --silent
+
+      - name: Publish Nightly to VitaDB
+        if: steps.nightly.outputs.name != ''
+        env:
+          VITADB_SECRET: ${{ secrets.VITADB_SECRET }}
+        run: |
+          : "${VITADB_SECRET:?Set the VITADB_SECRET repository secret}"
+          base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/Nightly"
+          curl --fail-with-body --silent --show-error \
+            --form-string "secret=$VITADB_SECRET" \
+            --form-string "vpk_url=$base_url/pcsx-awo.vpk" \
+            --form-string "zip_url=$base_url/pcsx-awo.zip" \
+            https://www.rinnegatamante.eu/vitadb/publish_nightly.php
