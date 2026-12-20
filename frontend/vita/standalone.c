@@ -26,6 +26,7 @@
 
 #include "rom_selector.h"
 #include "livearea_launch.h"
+#include "cheats.h"
 #include "savestates.h"
 #include "settings.h"
 #include "input_mapping.h"
@@ -1050,6 +1051,12 @@ int main(int argc, char **argv)
         }
 
         game_loaded = true;
+        {
+            char serial_buf[32] = "";
+            VitaRomSelector_GetDiscSerial(initial_path, serial_buf, sizeof(serial_buf));
+            VitaCheats_LoadForGame(game_path, serial_buf);
+            VitaCheats_ApplyToCore();
+        }
         input_sample_controllers();
         input_configure_psx_controllers(true);
         g_pause_requested = false;
@@ -1128,6 +1135,7 @@ int main(int argc, char **argv)
             }
 
             retro_unload_game();
+            VitaCheats_Unload();
             game_loaded = false;
             audio_clear();
 
@@ -1149,6 +1157,12 @@ int main(int argc, char **argv)
                     break;
                 }
                 game_loaded = true;
+                {
+                    char serial_buf[32] = "";
+                    VitaRomSelector_GetDiscSerial(restart_disc_path, serial_buf, sizeof(serial_buf));
+                    VitaCheats_LoadForGame(game_path, serial_buf);
+                    VitaCheats_ApplyToCore();
+                }
                 input_sample_controllers();
                 input_configure_psx_controllers(true);
                 g_pause_requested = false;

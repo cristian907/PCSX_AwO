@@ -25,8 +25,8 @@ extern "C" {
 
 typedef struct {
 	uint32_t	Addr;
-	uint16_t	Val;
-	uint16_t	OldVal;
+	uint32_t	Val;
+	uint32_t	OldVal;
 } CheatCode;
 
 typedef struct {

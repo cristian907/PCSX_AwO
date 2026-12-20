@@ -10,5 +10,6 @@
 #define PCSX_AWO_COVERS_PSARC PCSX_AWO_APP_ROOT "/covers.psarc"
 #define PCSX_AWO_SHADER_CACHE_DIR PCSX_AWO_APP_ROOT "/shader_cache"
 #define PCSX_AWO_GAME_CONFIGS_DIR PCSX_AWO_APP_ROOT "/configs"
+#define PCSX_AWO_CHEATS_DIR PCSX_AWO_APP_ROOT "/cheats"
 
 #endif

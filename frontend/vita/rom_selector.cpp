@@ -25,6 +25,7 @@
 #include <imgui_impl_vitagl.h>
 
 #include "rom_selector.h"
+#include "cheats.h"
 #include "disc_grouping.h"
 #include "launch_animation.h"
 #include "paths.h"
@@ -321,16 +322,27 @@ static int selector_option_count(void)
     for (size_t i = 0; i < sizeof(k_selector_options) / sizeof(k_selector_options[0]); ++i)
         if (selector_option_visible(k_selector_options[i]))
             ++count;
-    return count;
+    return count + VitaCheats_Count();
 }
 
 static const SelectorOption &selector_visible_option(int index)
 {
+    static SelectorOption s_cheat_option;
     for (size_t i = 0; i < sizeof(k_selector_options) / sizeof(k_selector_options[0]); ++i) {
         if (!selector_option_visible(k_selector_options[i]))
             continue;
         if (index-- == 0)
             return k_selector_options[i];
+    }
+    if (index >= 0 && index < VitaCheats_Count()) {
+        s_cheat_option.category = "CHEATS";
+        s_cheat_option.label = VitaCheats_GetName(index);
+        s_cheat_option.description = "GameShark/DuckStation cheat from ux0:data/pcsx-awo/cheats/. Takes effect immediately.";
+        s_cheat_option.key = "__vita_cheat__";
+        s_cheat_option.choices = NULL;
+        s_cheat_option.choice_count = index;
+        s_cheat_option.psx_clock = false;
+        return s_cheat_option;
     }
     return k_selector_options[0];
 }
@@ -1369,6 +1381,21 @@ static uint64_t disc_title_hash(const RomEntry &rom, std::string *serial_out,
  - Gran Turismo 2 - No MSAA since it causes spurious lines in 2D menus
  - Ehrgeiz - MSAA 2x since MSAA 4x causes random gpu lockups (HW bug?)
 */
+extern "C" void VitaRomSelector_GetDiscSerial(const char *game_path, char *out, size_t out_size)
+{
+    if (!out || out_size == 0)
+        return;
+    out[0] = '\0';
+    if (!game_path || !game_path[0])
+        return;
+    RomEntry rom;
+    rom.path = game_path;
+    std::string serial;
+    disc_title_hash(rom, &serial, NULL);
+    if (!serial.empty())
+        snprintf(out, out_size, "%s", serial.c_str());
+}
+
 extern "C" int VitaRomSelector_GetMsaaSamples(const char *game_path)
 {
     const char *msaa = VitaSettings_GetOption("vita_msaa");
@@ -2320,6 +2347,9 @@ static void restore_overlay_gl_state(const OverlayGLState &state)
 
 static std::string selector_option_value(const SelectorOption &option)
 {
+    if (strcmp(option.key, "__vita_cheat__") == 0)
+        return VitaCheats_IsEnabled(option.choice_count) ? "On" : "Off";
+
     const char *current = VitaSettings_GetOption(option.key);
     if (!current)
         return "?";
@@ -2370,6 +2400,10 @@ static void adjust_selector_option(int option_index, int direction)
         return;
 
     const SelectorOption &option = selector_visible_option(option_index);
+    if (strcmp(option.key, "__vita_cheat__") == 0) {
+        VitaCheats_SetEnabled(option.choice_count, !VitaCheats_IsEnabled(option.choice_count));
+        return;
+    }
     if (!selector_option_available(option))
         return;
     const char *current = VitaSettings_GetOption(option.key);
@@ -3683,6 +3717,9 @@ static void selector_task(void *arg)
                 revision != VitaSettings_GetRevision()) {
                 apply_aspect_setting();
                 apply_resolution_setting();
+                char serial_buf[32] = "";
+                VitaRomSelector_GetDiscSerial(roms[selected].path.c_str(), serial_buf, sizeof(serial_buf));
+                VitaCheats_LoadForGame(roms[selected].path.c_str(), serial_buf);
             }
         }
 

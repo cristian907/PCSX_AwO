@@ -16,6 +16,7 @@ typedef struct VitaBootDisc {
 
 int VitaRomSelector_Run(char *out_path, size_t out_size, VitaBootDisc *boot_disc);
 int VitaRomSelector_GetMsaaSamples(const char *game_path);
+void VitaRomSelector_GetDiscSerial(const char *game_path, char *out, size_t out_size);
 
 #define VITA_MAX_DISCS 8
 #define VITA_DISC_LABEL_SIZE 128

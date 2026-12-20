@@ -179,10 +179,88 @@ void SaveCheats(const char *filename) {
 	SysPrintf(_("Cheats saved to: %s\n"), filename);
 }
 
+static inline u16 cheat_read16(u32 addr) {
+	u32 a0 = addr & 0x001FFFFF;
+	u32 a1 = (addr + 1) & 0x001FFFFF;
+	return (u16)PSXMu8(a0) | ((u16)PSXMu8(a1) << 8);
+}
+
+static inline void cheat_write8(u32 addr, u8 val) {
+	u32 a = addr & 0x001FFFFF;
+	if (PSXMu8(a) != val) {
+		psxMu8ref(a) = val;
+		if (psxCpu && psxCpu->Clear)
+			psxCpu->Clear(a & ~3u, 1);
+	}
+}
+
+static inline void cheat_write16(u32 addr, u16 val) {
+	u32 a0 = addr & 0x001FFFFF;
+	u32 a1 = (addr + 1) & 0x001FFFFF;
+	if (cheat_read16(a0) != val) {
+		psxMu8ref(a0) = (u8)(val & 0xFF);
+		psxMu8ref(a1) = (u8)(val >> 8);
+		if (psxCpu && psxCpu->Clear) {
+			psxCpu->Clear(a0 & ~3u, 1);
+			if ((a0 & ~3u) != (a1 & ~3u))
+				psxCpu->Clear(a1 & ~3u, 1);
+		}
+	}
+}
+
+static inline void cheat_write32(u32 addr, u32 val) {
+	u32 a = addr & 0x001FFFFC;
+	if (psxMu32(a) != val) {
+		psxMu32ref(a) = SWAPu32(val);
+		if (psxCpu && psxCpu->Clear)
+			psxCpu->Clear(a, 1);
+	}
+}
+
+static int cheat_is_block_start(u8 t) {
+	return t == 0xA4 || t == 0xC4 || t == 0xD7 || t == 0x52;
+}
+
+static int cheat_is_single_cond(u8 t) {
+	return t == CHEAT_EQU8 || t == CHEAT_NOTEQU8 || t == CHEAT_LESSTHAN8 ||
+	       t == CHEAT_GREATERTHAN8 || t == CHEAT_EQU16 || t == CHEAT_NOTEQU16 ||
+	       t == CHEAT_LESSTHAN16 || t == CHEAT_GREATERTHAN16 ||
+	       t == CHEAT_BUTTONS1_16 || t == 0xA0;
+}
+
+static int cheat_skip_single_cond(int j, int endindex) {
+	while (j + 1 < endindex && cheat_is_single_cond((u8)(CheatCodes[j + 1].Addr >> 24)))
+		j++;
+	return j + 1;
+}
+
+static int cheat_skip_block(int j, int endindex) {
+	int depth = 1;
+	while (++j < endindex) {
+		u32 a = CheatCodes[j].Addr;
+		u32 v = CheatCodes[j].Val;
+		u8 t = (u8)(a >> 24);
+		if (a == 0 && v == 0xFFFF) {
+			if (--depth == 0)
+				return j;
+		} else if (cheat_is_block_start(t)) {
+			depth++;
+		}
+	}
+	return endindex - 1;
+}
+
+static u32 s_cheat_regs[16];
+static u32 s_d7_hold_frames[16];
+static u32 s_d7_last_frame[16];
+static u32 s_cheat_frame_tick = 0;
+
 // apply all enabled cheats
 void ApplyCheats() {
 	int		i, j, k, endindex;
 	int		was_enabled;
+
+	s_cheat_frame_tick++;
 
 	for (i = 0; i < NumCheats; i++) {
 		was_enabled = Cheats[i].WasEnabled;
@@ -198,33 +276,138 @@ void ApplyCheats() {
 		for (j = Cheats[i].First; j < endindex; j++) {
 			u8		type = (uint8_t)(CheatCodes[j].Addr >> 24);
 			u32		addr = (CheatCodes[j].Addr & 0x001FFFFF);
-			u16		val = CheatCodes[j].Val;
+			u32		val = CheatCodes[j].Val;
 			u32		taddr;
+
+			if (CheatCodes[j].Addr == 0 && val == 0xFFFF) {
+				continue; // block endif
+			}
 
 			if (!was_enabled) {
 				switch (type) {
 					case CHEAT_CONST16:
-						CheatCodes[j].OldVal = psxMu16(addr);
+						CheatCodes[j].OldVal = cheat_read16(addr);
 						break;
 					case CHEAT_CONST8:
 						CheatCodes[j].OldVal = psxMu8(addr);
+						break;
+					case 0x90:
+						CheatCodes[j].OldVal = psxMu32(addr & ~3u);
 						break;
 				}
 			}
 			else if (!Cheats[i].Enabled) {
 				val = CheatCodes[j].OldVal;
-				if (type != CHEAT_CONST16 && type != CHEAT_CONST8)
+				if (type != CHEAT_CONST16 && type != CHEAT_CONST8 && type != 0x90)
 					continue;
 			}
 
 			switch (type) {
 				case CHEAT_CONST8:
-					psxMu8ref(addr) = (u8)val;
+					cheat_write8(addr, (u8)val);
 					break;
 
 				case CHEAT_CONST16:
-					psxMu16ref(addr) = SWAPu16(val);
+					cheat_write16(addr, (u16)val);
 					break;
+
+				case 0x90: // DuckStation 32-bit constant write
+					cheat_write32(addr, val);
+					break;
+
+				case 0xA0: // DuckStation 32-bit equal (single-line)
+					if (psxMu32(addr & ~3u) != val)
+						j = cheat_skip_single_cond(j, endindex);
+					break;
+
+				case 0xA4: // DuckStation 32-bit equal (block until 00000000 FFFF)
+					if (psxMu32(addr & ~3u) != val)
+						j = cheat_skip_block(j, endindex);
+					break;
+
+				case 0xA6: // DuckStation 16-bit compare-and-replace
+				case 0xA7:
+					if (cheat_read16(addr) == (u16)(val >> 16))
+						cheat_write16(addr, (u16)(val & 0xFFFF));
+					break;
+
+				case 0xC4: // DuckStation 8-bit not-equal (block until 00000000 FFFF)
+					if (PSXMu8(addr) == (u8)val)
+						j = cheat_skip_block(j, endindex);
+					break;
+
+				case 0xF5: { // DuckStation 16-bit toggle/swap
+					u16 v0 = (u16)(val >> 16);
+					u16 v1 = (u16)(val & 0xFFFF);
+					u16 cur = cheat_read16(addr);
+					if (cur == v0)
+						cheat_write16(addr, v1);
+					else if (cur == v1)
+						cheat_write16(addr, v0);
+					break;
+				}
+
+				case 0xD7: { // DuckStation button tap/hold block-if
+					u32 slot = (CheatCodes[j].Addr >> 16) & 0x0F;
+					u32 thresh = CheatCodes[j].Addr & 0xFFFF;
+					u16 mask = (u16)(val & 0xFFFF);
+					u16 flags = (u16)(val >> 16);
+					u16 keys = in_keystate[0];
+					keys = (u16)((keys << 8) | (keys >> 8));
+					int pressed = (keys & mask) == mask;
+					if (s_d7_last_frame[slot] != s_cheat_frame_tick) {
+						s_d7_last_frame[slot] = s_cheat_frame_tick;
+						if (pressed) {
+							if (s_d7_hold_frames[slot] < 0xFFFFu)
+								s_d7_hold_frames[slot]++;
+						} else {
+							s_d7_hold_frames[slot] = 0;
+						}
+						if (flags & 0x0200) {
+							s_cheat_regs[slot] = s_d7_hold_frames[slot] > thresh
+								? thresh : s_d7_hold_frames[slot];
+						}
+					}
+					u32 target = (flags & 0x0200) ? 1u : thresh;
+					if (s_d7_hold_frames[slot] != target)
+						j = cheat_skip_block(j, endindex);
+					break;
+				}
+
+				case 0x51: { // DuckStation register VM ALU / load / store
+					u8 op = (u8)((CheatCodes[j].Addr >> 16) & 0xFF);
+					u8 src = (u8)((CheatCodes[j].Addr >> 8) & 0x0F);
+					u8 dst = (u8)(CheatCodes[j].Addr & 0x0F);
+					switch (op) {
+						case 0x03: s_cheat_regs[dst] = (u8)(s_cheat_regs[src] + val); break;
+						case 0x04: cheat_write8(s_cheat_regs[dst] + val, (u8)s_cheat_regs[src]); break;
+						case 0x05: s_cheat_regs[dst] = val & 0xFFu; break;
+						case 0x06: s_cheat_regs[dst] = PSXMu8((s_cheat_regs[src] + val) & 0x001FFFFF); break;
+						case 0x81: s_cheat_regs[dst] = psxMu32(val & 0x001FFFFC); break;
+						case 0x83: s_cheat_regs[dst] = s_cheat_regs[src] + val; break;
+						case 0x85: s_cheat_regs[dst] = val; break;
+					}
+					break;
+				}
+
+				case 0x52: { // DuckStation register VM compare block-if
+					u8 op = (u8)((CheatCodes[j].Addr >> 16) & 0xFF);
+					u8 reg = (u8)(CheatCodes[j].Addr & 0x0F);
+					u32 rv = (op >= 0x80) ? s_cheat_regs[reg] : (s_cheat_regs[reg] & 0xFFu);
+					u32 cmp = (op >= 0x80) ? val : (val & 0xFFu);
+					int cond = 0;
+					switch (op & 0x0F) {
+						case 0x0: cond = (rv == cmp); break;
+						case 0x1: cond = (rv != cmp); break;
+						case 0x2: cond = (rv > cmp); break;
+						case 0x3: cond = (rv >= cmp); break;
+						case 0x4: cond = (rv < cmp); break;
+						case 0x5: cond = (rv <= cmp); break;
+					}
+					if (!cond)
+						j = cheat_skip_block(j, endindex);
+					break;
+				}
 
 				case CHEAT_SCRATCHPAD16: // 1F
 					psxHu16ref(addr) = SWAPu16(val);
@@ -284,49 +467,49 @@ void ApplyCheats() {
 
 				case CHEAT_EQU8:
 					if (PSXMu8(addr) != (u8)val)
-						j++; // skip the next code
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_NOTEQU8:
 					if (PSXMu8(addr) == (u8)val)
-						j++; // skip the next code
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_LESSTHAN8:
 					if (PSXMu8(addr) >= (u8)val)
-						j++; // skip the next code
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_GREATERTHAN8:
 					if (PSXMu8(addr) <= (u8)val)
-						j++; // skip the next code
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_EQU16:
-					if (PSXMu16(addr) != val)
-						j++; // skip the next code
+					if (cheat_read16(addr) != (u16)val)
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_NOTEQU16:
-					if (PSXMu16(addr) == val)
-						j++; // skip the next code
+					if (cheat_read16(addr) == (u16)val)
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_LESSTHAN16:
-					if (PSXMu16(addr) >= val)
-						j++; // skip the next code
+					if (cheat_read16(addr) >= (u16)val)
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_GREATERTHAN16:
-					if (PSXMu16(addr) <= val)
-						j++; // skip the next code
+					if (cheat_read16(addr) <= (u16)val)
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 
 				case CHEAT_BUTTONS1_16: { // D4
 					u16 keys = in_keystate[0];
 					keys = (keys << 8) | (keys >> 8);
-					if (keys != val)
-						j++; // skip the next code
+					if (keys != (u16)val)
+						j = cheat_skip_single_cond(j, endindex);
 					break;
 				}
 
@@ -383,7 +566,7 @@ int AddCheat(const char *descr, char *code) {
 
 		if (r != 2)
 			SysPrintf("cheat %d: couldn't parse '%s'\n", NumCodes, p1);
-		else if (t1 >= 0x10000000) {
+		else if (t1 >= 0x10000000 || (t1 == 0 && t2 == 0xFFFF)) {
 			if (NumCodes >= NumCodesAllocated) {
 				NumCodesAllocated += ALLOC_INCREMENT;
 
@@ -455,7 +638,7 @@ int EditCheat(int index, const char *descr, char *code) {
 		t2 = 0;
 		sscanf(p1, "%x %x", &t1, &t2);
 
-		if (t1 > 0x10000000) {
+		if (t1 >= 0x10000000 || (t1 == 0 && t2 == 0xFFFF)) {
 			if (NumCodes >= NumCodesAllocated) {
 				NumCodesAllocated += ALLOC_INCREMENT;
 
