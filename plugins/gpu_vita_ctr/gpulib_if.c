@@ -67,8 +67,10 @@ extern int ParseTaglessPrimitive(u32 *command);
 extern void VitaCtrNativeGpu_SetDisplayEnv(int x, int y, int w, int h, int screen_x, int screen_y, int screen_w, int screen_h, int depth24, int rgb24_source_byte_offset);
 extern void VitaCtrNativeRenderer_SetPresentationAspect(int width, int height);
 extern void VitaCtrNativeRenderer_SetAspectMode(int mode);
+extern void VitaCtrNativeRenderer_SetResolutionScale(int percent);
 extern const char *VitaSettings_GetOption(const char *key);
 extern void VitaCtrNativeRenderer_CopyGuestVRAM(const u16 *src, int x, int y, int w, int h);
+extern void VitaCtrNativeRenderer_MoveVRAM(int sx, int sy, int dx, int dy, int w, int h, int setMsb);
 extern void VitaCtrNativeRenderer_MarkMainCpuVRAM(int x, int y, int w, int h);
 extern void VitaCtrNativeRenderer_ApplyMainCpuVRAM(void);
 extern void VitaCtrNativeRenderer_ApplyMainCpuVRAMDraw(void);
@@ -76,6 +78,8 @@ extern void VitaCtrNativeRenderer_DiscardMainCpuVRAM(void);
 extern void VitaCtrNativeRenderer_ReadGuestVRAM(u16 *dst, int x, int y, int w, int h);
 extern void NativeGpu_SetFrontendDisplayBlank(int blank);
 extern int NativeGpu_GetRenderDisplayBlank(void);
+extern void VitaCtrNativeGpu_SetFrontendVBlankCount(u32 vblankCount);
+extern u32 VitaCtrNativeGpu_GetRenderVBlankCount(void);
 extern int NativeGpu_FrameUsesVRAMScanout(void);
 extern void NativeGpu_ForceSynchronousFrame(void);
 extern void NativeRenderer_PresentBlank(void);
@@ -147,10 +151,6 @@ int NativeGpuLinks_IsRegisteredHostRange(const void *hostPtr, size_t size)
 
 int Platform_BeginScene(void)
 {
-#ifdef __vita__
-    if (!s_neon_selected)
-        VitaFrameInterp_BeginFrame();
-#endif
     NativeRenderer_BeginScene();
     return 1;
 }
@@ -161,6 +161,10 @@ void Platform_EndScene(void)
     const DRAWENV *draw = NativeGpu_GetRenderDrawEnv();
     const int blank = NativeGpu_GetRenderDisplayBlank();
     const int use_vram_scanout = NativeGpu_FrameUsesVRAMScanout();
+#ifdef __vita__
+    if (!s_neon_selected && !blank)
+        VitaFrameInterp_BeginFrame(VitaCtrNativeGpu_GetRenderVBlankCount());
+#endif
     if (!display->isrgb24 && !use_vram_scanout) {
         // CPU-only PS1 frames have no primitive batch, so draw-page uploads must also be applied here.
         VitaCtrNativeRenderer_ApplyMainCpuVRAMDraw();
@@ -264,9 +268,18 @@ static void backend_copy_guest(void *arg)
     NativeRenderer_EndScene();
     VitaCtrNativeRenderer_CopyGuestVRAM(s_guest_vram,
         task->x, task->y, task->w, task->h);
-    NativeRenderer_UpdateVRAM();
     if (!NativeGpu_GetRenderDispEnv()->isrgb24)
         VitaCtrNativeRenderer_MarkMainCpuVRAM(task->x, task->y, task->w, task->h);
+}
+
+static void backend_move_vram(void *arg)
+{
+    VitaCtrVramTask *task = (VitaCtrVramTask *)arg;
+    NativeRenderer_EndScene();
+    VitaCtrNativeRenderer_MoveVRAM(task->x, task->y,
+        task->dst_x, task->dst_y, task->w, task->h, task->r != 0);
+    if (!NativeGpu_GetRenderDispEnv()->isrgb24)
+        VitaCtrNativeRenderer_MarkMainCpuVRAM(task->dst_x, task->dst_y, task->w, task->h);
 }
 
 static void backend_read_guest(void *arg)
@@ -330,7 +343,7 @@ int MoveImage(RECT16 *rect, int x, int y)
     task.h = rect->h;
     task.dst_x = x;
     task.dst_y = y;
-    vram_task_sync(backend_copy, &task);
+    vram_task_sync(backend_move_vram, &task);
     return 0;
 }
 
@@ -414,6 +427,15 @@ static void backend_renderer_init(void *arg)
     else if (aspect && strcmp(aspect, "16:9_unstretched") == 0)
         aspect_mode = 2;
     VitaCtrNativeRenderer_SetAspectMode(aspect_mode);
+    const char *res_scale = VitaSettings_GetOption("vita_resolution_scale");
+    int scale_percent = 100;
+    if (res_scale && strcmp(res_scale, "75") == 0)
+        scale_percent = 75;
+    else if (res_scale && strcmp(res_scale, "67") == 0)
+        scale_percent = 67;
+    else if (res_scale && strcmp(res_scale, "50") == 0)
+        scale_percent = 50;
+    VitaCtrNativeRenderer_SetResolutionScale(scale_percent);
     VitaCtrNativeRenderer_CopyGuestVRAM(s_guest_vram, 0, 0, 1024, 512);
     NativeRenderer_UpdateVRAM();
     task->result = 1;
@@ -708,6 +730,26 @@ void renderer_sync_vram_to_cpu(int x, int y, int w, int h)
     NativeGpu_RunBackendTaskSync(backend_read_guest, &task);
 }
 
+int renderer_move_vram(int sx, int sy, int dx, int dy, int w, int h, int set_msb)
+{
+    VitaCtrVramTask task;
+    if (s_neon_selected || !s_context_ready)
+        return 0;
+    if (w <= 0 || h <= 0)
+        return 1;
+
+    memset(&task, 0, sizeof(task));
+    task.x = sx;
+    task.y = sy;
+    task.dst_x = dx;
+    task.dst_y = dy;
+    task.w = w;
+    task.h = h;
+    task.r = set_msb ? 1 : 0;
+    vram_task_sync(backend_move_vram, &task);
+    return 1;
+}
+
 void renderer_set_interlace(int enable, int is_odd)
 {
     if (s_neon_selected) {
@@ -810,6 +852,7 @@ int renderer_present_frame(struct psx_gpu *psx_gpu, int src_x, int src_y, int sr
     }
     VitaCtrNativeGpu_SetDisplayEnv(src_x, src_y, display_width, display_height,
         x, y, w, h, rgb24, src_byte_offset);
+    VitaCtrNativeGpu_SetFrontendVBlankCount(*psx_gpu->state.frame_count);
     NativeGpu_SetFrontendDisplayBlank(0);
     NativeGpu_SubmitFrontendFrame();
     NativeGpu_BeginFrontendFrame();

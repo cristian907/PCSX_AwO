@@ -52,6 +52,8 @@ static VitaOptionEntry g_options[] = {
     { "pcsx_rearmed_screen_centering", "borderless", {0} },
     { "vita_aspect_ratio", "4:3", {0} },
     { "vita_renderer", "high_octane", {0} },
+    { "vita_resolution_scale", "100", {0} },
+    { "vita_msaa", "auto", {0} },
     { "vita_frame_interpolation", "off", {0} },
     { "vita_controller_type", "dualshock", {0} },
     { "vita_controller_p2", "dualshock", {0} },

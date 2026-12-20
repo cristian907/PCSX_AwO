@@ -981,6 +981,8 @@ int main(int argc, char **argv)
     }
     if (game_path[0]) {
         const char *disc_path = boot_disc.path[0] ? boot_disc.path : game_path;
+        if (!relaunch_samples)
+            VitaSettings_BeginGame(game_path);
         const int samples = relaunch_samples ? relaunch_samples :
             VitaRomSelector_GetMsaaSamples(disc_path);
         if (!NativeGpu_SetMultisampleSamples(samples))
@@ -998,6 +1000,9 @@ int main(int argc, char **argv)
                 break;
             }
         }
+
+        if (VitaSettings_BeginGame(game_path) < 0)
+            sceClibPrintf("PCSX AwO: could not load or create game settings for %s\n", game_path);
 
         const char *msaa_disc_path = boot_disc.path[0] ? boot_disc.path : game_path;
         const int required_samples = VitaRomSelector_GetMsaaSamples(msaa_disc_path);
@@ -1023,8 +1028,6 @@ int main(int argc, char **argv)
             exit_code = 3;
             break;
         }
-        if (VitaSettings_BeginGame(game_path) < 0)
-            sceClibPrintf("PCSX AwO: could not load or create game settings for %s\n", game_path);
         sceClibPrintf("PCSX AwO: booting %s\n", game_path);
         memset(&game, 0, sizeof(game));
         game.path = game_path;
@@ -1129,6 +1132,13 @@ int main(int argc, char **argv)
             audio_clear();
 
             if (ret == VITA_PAUSE_RESTART) {
+                const char *restart_disc_path = boot_disc.path[0] ? boot_disc.path : game_path;
+                const int restart_samples = VitaRomSelector_GetMsaaSamples(restart_disc_path);
+                if (restart_samples != NativeGpu_GetMultisampleSamples()) {
+                    sceClibPrintf("PCSX AwO: restarting with MSAA %dx for %s\n",
+                        restart_samples, game_path);
+                    relaunch_with_msaa(game_path, &boot_disc, restart_samples);
+                }
                 sceClibPrintf("PCSX AwO: restarting %s\n", game_path);
                 memset(&game, 0, sizeof(game));
                 game.path = game_path;

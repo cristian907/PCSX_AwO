@@ -51,6 +51,7 @@ extern "C" int NativeGpu_InitBackend(int width, int height);
 extern "C" void NativeGpu_RunBackendTaskSync(void (*task)(void *), void *arg);
 extern "C" void VitaCtrNativeRenderer_PresentCurrentFrame(void);
 extern "C" void VitaCtrNativeRenderer_SetAspectMode(int mode);
+extern "C" void VitaCtrNativeRenderer_SetResolutionScale(int percent);
 extern "C" void NativeRenderer_SwapWindow(void);
 
 struct RomEntry {
@@ -221,6 +222,14 @@ static const OptionChoice k_multitap_choices[] = {
     { "port 2", "Port 2 (P2-P4)" },
     { "ports 1 and 2", "Both (2+2)" }
 };
+static const OptionChoice k_resolution_scale_choices[] = {
+    { "100", "Native (544p)" }, { "75", "75% (408p)" },
+    { "67", "67% (360p)" }, { "50", "50% (272p)" }
+};
+static const OptionChoice k_msaa_choices[] = {
+    { "auto", "Auto" }, { "1x", "Off" },
+    { "2x", "2x" }, { "4x", "4x" }
+};
 static const OptionChoice k_frame_interpolation_choices[] = {
     { "off", "Off" }, { "blend", "Blending (Low Quality)" },
     { "motion", "Optical Flow (High Quality)" }
@@ -248,6 +257,8 @@ static const SelectorOption k_selector_options[] = {
     { "SYSTEM", "CD Read-Ahead", "Caches upcoming sectors on a background thread. This reduces storage stalls without changing PlayStation CD-ROM timing.", "pcsx_rearmed_cd_readahead", k_cd_readahead_choices, 6, false },
     { "VIDEO", "Aspect Ratio", "4:3 is the original output. 16:9 Stretched fills the screen by stretching 4:3. 16:9 Unstretched is exclusive to High Octane and uses an experimental widescreen projection that may show culling or background artifacts.", "vita_aspect_ratio", k_aspect_choices, 3, false },
     { "VIDEO", "Renderer", "ReARMed is the original NEON software rasterizer; High Octane uses the Vita GPU through vitaGL. Applied when starting or restarting a game.", "vita_renderer", k_renderer_choices, 2, false },
+    { "VIDEO", "Internal Resolution", "High Octane only: scales the internal 3D render target. Lowering to 75%, 67% or 50% greatly improves GPU fillrate in heavy smoke/transparency scenes. Takes effect immediately.", "vita_resolution_scale", k_resolution_scale_choices, 4, false },
+    { "VIDEO", "MSAA", "High Octane only: hardware anti-aliasing level. Lowering to 2x or Off improves GPU fillrate in heavy effects like smoke. Applied on game start or restart.", "vita_msaa", k_msaa_choices, 4, false },
     { "VIDEO", "Frame Generation", "High Octane only: generates intermediate display frames for games rendering near 25-30 FPS. Optical Flow estimates motion between frames. Adds latency and GPU load; disabled when post-processing is enabled.", "vita_frame_interpolation", k_frame_interpolation_choices, 3, false },
     { "VIDEO", "Enhanced Resolution", "NEON only: renders supported low-resolution 3D scenes at 2x internal resolution. Increases CPU and memory usage; may introduce graphical artifacts. Applied on game start/restart.", "pcsx_rearmed_neon_enhancement_enable", k_toggle_choices, 2, false },
     { "VIDEO", "Post-processing", "Optional post-processing shader", "vita_postfx", k_postfx_choices, (int)(sizeof(k_postfx_choices) / sizeof(k_postfx_choices[0])), false },
@@ -339,6 +350,11 @@ static bool selector_option_available(const SelectorOption &option)
     if (strcmp(option.key, "pcsx_rearmed_neon_enhancement_enable") == 0) {
         const char *renderer = VitaSettings_GetOption("vita_renderer");
         return renderer && strcmp(renderer, "neon") == 0;
+    }
+    if (strcmp(option.key, "vita_resolution_scale") == 0 ||
+        strcmp(option.key, "vita_msaa") == 0) {
+        const char *renderer = VitaSettings_GetOption("vita_renderer");
+        return !renderer || strcmp(renderer, "high_octane") == 0;
     }
     if (strcmp(option.key, "vita_frame_interpolation") == 0) {
         const char *renderer = VitaSettings_GetOption("vita_renderer");
@@ -1355,6 +1371,15 @@ static uint64_t disc_title_hash(const RomEntry &rom, std::string *serial_out,
 */
 extern "C" int VitaRomSelector_GetMsaaSamples(const char *game_path)
 {
+    const char *msaa = VitaSettings_GetOption("vita_msaa");
+    if (msaa) {
+        if (strcmp(msaa, "1x") == 0)
+            return 1;
+        if (strcmp(msaa, "2x") == 0)
+            return 2;
+        if (strcmp(msaa, "4x") == 0)
+            return 4;
+    }
     if (!game_path || !game_path[0])
         return 4;
     RomEntry rom;
@@ -2312,6 +2337,19 @@ static std::string selector_option_value(const SelectorOption &option)
     return current;
 }
 
+static void apply_resolution_setting(void)
+{
+    const char *value = VitaSettings_GetOption("vita_resolution_scale");
+    int percent = 100;
+    if (value && strcmp(value, "75") == 0)
+        percent = 75;
+    else if (value && strcmp(value, "67") == 0)
+        percent = 67;
+    else if (value && strcmp(value, "50") == 0)
+        percent = 50;
+    VitaCtrNativeRenderer_SetResolutionScale(percent);
+}
+
 static void apply_aspect_setting(void)
 {
     const char *value = VitaSettings_GetOption("vita_aspect_ratio");
@@ -2391,6 +2429,8 @@ static void adjust_selector_option(int option_index, int direction)
         if (strcmp(option.key, "vita_aspect_ratio") == 0 ||
             strcmp(option.key, "vita_renderer") == 0)
             apply_aspect_setting();
+        if (strcmp(option.key, "vita_resolution_scale") == 0)
+            apply_resolution_setting();
     }
 }
 
@@ -3640,8 +3680,10 @@ static void selector_task(void *arg)
         if (!roms.empty() && !launching) {
             const unsigned revision = VitaSettings_GetRevision();
             if (VitaSettings_SelectGame(roms[selected].path.c_str()) == 0 &&
-                revision != VitaSettings_GetRevision())
+                revision != VitaSettings_GetRevision()) {
                 apply_aspect_setting();
+                apply_resolution_setting();
+            }
         }
 
         if (!launching) {

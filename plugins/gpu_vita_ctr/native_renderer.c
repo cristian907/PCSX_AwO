@@ -82,6 +82,13 @@ global_variable int s_previousMixedSTPBlend = 0;
 global_variable int s_previousDepthMode = 0;
 global_variable int s_previousDepthWrite = 1;
 global_variable int s_previousStencilMode = 0;
+#ifdef __vita__
+global_variable int s_stencilEverUsed = 0;
+global_variable int s_fastBeginClearPending = 0;
+global_variable u8 s_fastBeginClearR = 0;
+global_variable u8 s_fastBeginClearG = 0;
+global_variable u8 s_fastBeginClearB = 0;
+#endif
 global_variable int s_previousScissorState = 0;
 global_variable int s_previousScissorRectValid = 0;
 global_variable int s_previousScissorX = 0;
@@ -120,11 +127,10 @@ global_variable TextureID s_presentLutTexture = (TextureID)-1;
 #endif
 // NOTE(penta3): Single persistent VRAM texture, matching real PS1's single 1MB VRAM. PS1 page-flips two windows *inside* one VRAM; it never keeps two full copies. The old double buffer existed only to orphan the texture on the per-frame full re-upload, which no longer happens (we upload dirty rects).
 #define NATIVE_VRAM_DIRTY_RECT_CAP 128
-#define NATIVE_VRAM_TILE_SIZE      8
-#define NATIVE_VRAM_TILE_COLS      (VRAM_WIDTH / NATIVE_VRAM_TILE_SIZE)
-#define NATIVE_VRAM_TILE_ROWS      (VRAM_HEIGHT / NATIVE_VRAM_TILE_SIZE)
-#define NATIVE_VRAM_TILE_COUNT     (NATIVE_VRAM_TILE_COLS * NATIVE_VRAM_TILE_ROWS)
-#define NATIVE_VRAM_TILE_WORDS     (NATIVE_VRAM_TILE_COUNT / 32)
+#define NATIVE_VRAM_TILE_W         16
+#define NATIVE_VRAM_TILE_H         1
+#define NATIVE_VRAM_TILE_COLS      (VRAM_WIDTH / NATIVE_VRAM_TILE_W)
+#define NATIVE_VRAM_TILE_ROWS      (VRAM_HEIGHT / NATIVE_VRAM_TILE_H)
 
 // NOTE(aalhendi): Native splits PS1 VRAM between a CPU mirror and one packed GPU texture. CPU writes are uploaded before GPU reads; GPU-newer tiles are resolved into the CPU mirror only when game code reads those VRAM regions.
 struct NativeVramState
@@ -132,7 +138,7 @@ struct NativeVramState
 	TextureID texture;
 	u16 cpuPixels[VRAM_WIDTH * VRAM_HEIGHT];
 	RECT16 cpuDirtyRects[NATIVE_VRAM_DIRTY_RECT_CAP];
-	u32 gpuNewerTiles[NATIVE_VRAM_TILE_WORDS];
+	u64 gpuNewerRows[NATIVE_VRAM_TILE_ROWS];
 	s32 cpuDirtyRectCount;
 };
 
@@ -161,13 +167,15 @@ struct NativeP4CacheEntry
 	u32 bufferPageVersion[2];
 	u32 bufferPaletteVersion[2];
 	u32 bufferWriteFrame[2];
+	u64 visibleBlockMask[64];
+	u64 stpBlockMask[64];
 	u8 activeBuffer;
 	b32 occupied;
 };
 
 global_variable struct NativeP4CacheEntry s_p4Cache[NATIVE_P4_CACHE_CAPACITY];
 global_variable u32 s_p4CacheUseCounter;
-global_variable u8 s_p4UploadData[NATIVE_P4_UPLOAD_BYTES];
+global_variable u8 s_p4UploadData[NATIVE_P4_UPLOAD_BYTES] __attribute__((aligned(16)));
 global_variable u32 s_p4FrameSerial = 1;
 global_variable s32 s_p4LastLookupIndex = -1;
 global_variable u32 s_p4LastLookupKey = 0xffffffffu;
@@ -179,8 +187,27 @@ struct NativeP4HashEntry
 };
 
 global_variable struct NativeP4HashEntry s_p4Hash[NATIVE_P4_HASH_CAPACITY];
-global_variable u32 s_paletteRowGeneration[VRAM_HEIGHT];
+global_variable int s_p4HashDirty;
+global_variable int s_p4CacheHighWater;
+
+#define NATIVE_P8_CACHE_CAPACITY 64
+#define NATIVE_P8_HASH_CAPACITY  256
+#define NATIVE_P8_PALETTE_BYTES  (256 * 4)
+#define NATIVE_P8_INDEX_BYTES    (TPAGE_WIDTH * TPAGE_HEIGHT)
+#define NATIVE_P8_UPLOAD_BYTES   (NATIVE_P8_PALETTE_BYTES + NATIVE_P8_INDEX_BYTES)
+
+global_variable struct NativeP4CacheEntry s_p8Cache[NATIVE_P8_CACHE_CAPACITY];
+global_variable u32 s_p8CacheUseCounter;
+global_variable u8 s_p8UploadData[NATIVE_P8_UPLOAD_BYTES] __attribute__((aligned(16)));
+global_variable s32 s_p8LastLookupIndex = -1;
+global_variable u32 s_p8LastLookupKey = 0xffffffffu;
+global_variable struct NativeP4HashEntry s_p8Hash[NATIVE_P8_HASH_CAPACITY];
+global_variable int s_p8HashDirty;
+global_variable int s_p8CacheHighWater;
+#define NATIVE_PALETTE_QUADRANT_COUNT 4
+global_variable u32 s_paletteRowGeneration[VRAM_HEIGHT][NATIVE_PALETTE_QUADRANT_COUNT];
 global_variable u32 s_paletteCacheGeneration[2][NATIVE_PALETTE_CLUT_COUNT];
+global_variable u32 s_paletteCacheGenerationHi[NATIVE_PALETTE_CLUT_COUNT];
 global_variable u8 s_paletteCacheProperties[2][NATIVE_PALETTE_CLUT_COUNT];
 
 internal u32 NativeRenderer_P4HashSlot(u32 key)
@@ -246,6 +273,68 @@ internal int NativeRenderer_FindP4Hash(u32 key)
 			}
 		}
 		slot = (slot + 1) & (NATIVE_P4_HASH_CAPACITY - 1);
+	}
+	return -1;
+}
+
+internal u32 NativeRenderer_P8HashSlot(u32 key)
+{
+	return (key * 2654435761u) & (NATIVE_P8_HASH_CAPACITY - 1);
+}
+
+internal void NativeRenderer_InsertP8Hash(u32 key, int cacheIndex)
+{
+	u32 slot = NativeRenderer_P8HashSlot(key);
+	for (u32 probe = 0; probe < NATIVE_P8_HASH_CAPACITY; probe++)
+	{
+		struct NativeP4HashEntry *hashEntry = &s_p8Hash[slot];
+		if (hashEntry->key == 0xffffffffu || hashEntry->key == key)
+		{
+			hashEntry->key = key;
+			hashEntry->cacheIndex = (s16)cacheIndex;
+			return;
+		}
+		slot = (slot + 1) & (NATIVE_P8_HASH_CAPACITY - 1);
+	}
+}
+
+internal void NativeRenderer_RebuildP8Hash(void)
+{
+	memset(s_p8Hash, 0xff, sizeof(s_p8Hash));
+	for (int cacheIndex = 0; cacheIndex < s_p8CacheHighWater; cacheIndex++)
+	{
+		const struct NativeP4CacheEntry *entry = &s_p8Cache[cacheIndex];
+		if (entry->occupied)
+		{
+			const u32 key = NativeRenderer_P4Key(entry->page, entry->clut, entry->superTurboTint);
+			NativeRenderer_InsertP8Hash(key, cacheIndex);
+		}
+	}
+}
+
+internal int NativeRenderer_FindP8Hash(u32 key)
+{
+	u32 slot = NativeRenderer_P8HashSlot(key);
+	for (u32 probe = 0; probe < NATIVE_P8_HASH_CAPACITY; probe++)
+	{
+		const struct NativeP4HashEntry *hashEntry = &s_p8Hash[slot];
+		if (hashEntry->key == 0xffffffffu)
+		{
+			return -1;
+		}
+		if (hashEntry->key == key)
+		{
+			const int cacheIndex = hashEntry->cacheIndex;
+			if (cacheIndex >= 0 && cacheIndex < NATIVE_P8_CACHE_CAPACITY)
+			{
+				const struct NativeP4CacheEntry *entry = &s_p8Cache[cacheIndex];
+				if (entry->occupied && NativeRenderer_P4Key(entry->page, entry->clut, entry->superTurboTint) == key)
+				{
+					return cacheIndex;
+				}
+			}
+		}
+		slot = (slot + 1) & (NATIVE_P8_HASH_CAPACITY - 1);
 	}
 	return -1;
 }
@@ -376,6 +465,7 @@ global_variable int s_presentAspectH = 3;
 global_variable SDL_Rect s_presentViewport = {0, 0, 0, 0};
 global_variable int s_presentAspectMode = 0;
 #ifdef __vita__
+global_variable int s_resolutionScalePercent = 100;
 global_variable SDL_Rect s_postfxViewport = {0, 0, 0, 0};
 #endif
 
@@ -431,9 +521,12 @@ internal void NativeRenderer_EnsureRenderTarget(struct NativeRenderTarget *targe
 internal void NativeRenderer_BindMainRenderTarget(void);
 internal void NativeRenderer_DrawVRAMRegion(int x, int y, int width, int height);
 internal int NativeRenderer_ClipVRAMRect(RECT16 *out, int x, int y, int w, int h);
+void NativeRenderer_SetBlendMode(BlendMode blendMode);
+void NativeRenderer_SetMixedSTPBlendMode(BlendMode blendMode);
 internal void NativeRenderer_LoadRenderTargetFromVRAM(struct NativeRenderTarget *target, int x, int y, int logicalWidth, int logicalHeight);
 internal void NativeRenderer_ClearMainCpuDirty(void);
 internal void NativeRenderer_DestroyPSXShaders(void);
+internal float NativeRenderer_PSXColorComponentFloat(u8 value);
 
 #ifdef __vita__
 internal int NativeRenderer_WidePageOverlaps(const RECT16 *a, int x, int y, int w, int h)
@@ -505,6 +598,11 @@ internal int NativeRenderer_WidePageEligible(const RECT16 *rect)
 	       rect->x + rect->w <= display->disp.x + display->disp.w &&
 	       rect->y + rect->h <= display->disp.y + display->disp.h;
 }
+
+int VitaCtrNativeRenderer_IsWidePageEligible(const RECT16 *rect)
+{
+	return rect != NULL && NativeRenderer_WidePageEligible(rect);
+}
 #endif
 
 global_variable GLuint s_glVertexArray[MAX_NUM_VERTEX_BUFFERS];
@@ -517,6 +615,14 @@ global_variable GLuint s_glVramFramebuffer;
 global_variable TextureID s_vramUploadTexture;
 global_variable ShaderID s_vramUploadShader;
 global_variable GLint s_vramUploadRectLoc;
+global_variable ShaderID s_vramBlitShader;
+global_variable GLint s_vramBlitTargetRectLoc = -1;
+global_variable GLint s_vramBlitSourceRectLoc = -1;
+global_variable GLint s_vramBlitSetMsbLoc = -1;
+global_variable TextureID s_vramCopyTexture;
+global_variable GLuint s_vramCopyFramebuffer;
+global_variable int s_vramCopyWidth;
+global_variable int s_vramCopyHeight;
 #endif
 
 #ifndef __vita__
@@ -657,7 +763,26 @@ void NativeRenderer_Shutdown(void)
 	NativeRenderer_DestroyTexture(s_vram.texture);
 #ifdef __vita__
 	NativeRenderer_DestroyTexture(s_vramUploadTexture);
+	s_vramUploadTexture = 0;
 	glDeleteProgram(s_vramUploadShader);
+	s_vramUploadShader = 0;
+	if (s_vramBlitShader != 0)
+	{
+		glDeleteProgram(s_vramBlitShader);
+		s_vramBlitShader = 0;
+	}
+	if (s_vramCopyFramebuffer != 0)
+	{
+		glDeleteFramebuffers(1, &s_vramCopyFramebuffer);
+		s_vramCopyFramebuffer = 0;
+	}
+	if (s_vramCopyTexture != 0)
+	{
+		NativeRenderer_DestroyTexture(s_vramCopyTexture);
+		s_vramCopyTexture = 0;
+	}
+	s_vramCopyWidth = 0;
+	s_vramCopyHeight = 0;
 #endif
 
 	NativeRenderer_DestroyTexture(s_whiteTexture);
@@ -682,6 +807,16 @@ void NativeRenderer_Shutdown(void)
 			if (s_p4Cache[cacheIndex].texture[bufferIndex] != 0)
 			{
 				NativeRenderer_DestroyTexture(s_p4Cache[cacheIndex].texture[bufferIndex]);
+			}
+		}
+	}
+	for (int cacheIndex = 0; cacheIndex < NATIVE_P8_CACHE_CAPACITY; cacheIndex++)
+	{
+		for (int bufferIndex = 0; bufferIndex < 2; bufferIndex++)
+		{
+			if (s_p8Cache[cacheIndex].texture[bufferIndex] != 0)
+			{
+				NativeRenderer_DestroyTexture(s_p8Cache[cacheIndex].texture[bufferIndex]);
 			}
 		}
 	}
@@ -719,8 +854,22 @@ void NativeRenderer_BeginScene(void)
 			s_p4Cache[cacheIndex].bufferWriteFrame[0] = 0;
 			s_p4Cache[cacheIndex].bufferWriteFrame[1] = 0;
 		}
+		for (int cacheIndex = 0; cacheIndex < NATIVE_P8_CACHE_CAPACITY; cacheIndex++)
+		{
+			s_p8Cache[cacheIndex].bufferWriteFrame[0] = 0;
+			s_p8Cache[cacheIndex].bufferWriteFrame[1] = 0;
+		}
 	}
-	NativeRenderer_RebuildP4Hash();
+	if (s_p4HashDirty)
+	{
+		NativeRenderer_RebuildP4Hash();
+		s_p4HashDirty = 0;
+	}
+	if (s_p8HashDirty)
+	{
+		NativeRenderer_RebuildP8Hash();
+		s_p8HashDirty = 0;
+	}
 #endif
 	s_lastBoundTexture = 0;
 
@@ -732,6 +881,23 @@ void NativeRenderer_BeginScene(void)
 	// Page-backed frames must not initialize the unused main render target.
 	if (!NativeGpu_FrameUsesVRAMScanout())
 	{
+#ifdef __vita__
+		if (s_fastBeginClearPending)
+		{
+			s_fastBeginClearPending = 0;
+			const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+			glDisable(GL_SCISSOR_TEST);
+			glClearColor(NativeRenderer_PSXColorComponentFloat(s_fastBeginClearR),
+			             NativeRenderer_PSXColorComponentFloat(s_fastBeginClearG),
+			             NativeRenderer_PSXColorComponentFloat(s_fastBeginClearB), 0.0f);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (s_stencilEverUsed ? GL_STENCIL_BUFFER_BIT : 0));
+			if (previousScissorEnabled)
+			{
+				glEnable(GL_SCISSOR_TEST);
+			}
+		}
+		else
+#endif
 		if (!NativeGpu_GetRenderDrawEnv()->isbg)
 		{
 			// Preserve CPU uploads for ordered draw-page and display-page composition.
@@ -743,7 +909,7 @@ void NativeRenderer_BeginScene(void)
 			const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
 			glDisable(GL_SCISSOR_TEST);
 #ifdef __vita__
-			glClear(GL_STENCIL_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glClear(GL_DEPTH_BUFFER_BIT | (s_stencilEverUsed ? GL_STENCIL_BUFFER_BIT : 0));
 #else
 			glClear(GL_STENCIL_BUFFER_BIT);
 #endif
@@ -970,6 +1136,19 @@ internal void NativeRenderer_BindMainRenderTarget(void)
 		physicalHeight = (s_presentViewport.h > 0) ? s_presentViewport.h : g_windowHeight;
 	}
 #endif
+#ifdef __vita__
+	if (s_resolutionScalePercent > 0 && s_resolutionScalePercent < 100)
+	{
+		physicalWidth = (physicalWidth * s_resolutionScalePercent + 50) / 100;
+		physicalHeight = (physicalHeight * s_resolutionScalePercent + 50) / 100;
+		physicalWidth = (physicalWidth + 15) & ~15;
+		physicalHeight = (physicalHeight + 1) & ~1;
+		if (physicalWidth < 64)
+			physicalWidth = 64;
+		if (physicalHeight < 64)
+			physicalHeight = 64;
+	}
+#endif
 
 	NativeRenderer_EnsureRenderTarget(&s_mainRenderTarget, physicalWidth, physicalHeight);
 	s_mainRenderTarget.logicalWidth = logicalWidth;
@@ -981,10 +1160,25 @@ internal void NativeRenderer_DrawVRAMRegion(int x, int y, int width, int height)
 {
 	glUseProgram(s_presentVramShader);
 	glUniform4f(s_presentVramSourceRectLoc, (float)x, (float)y, (float)width, (float)height);
+#ifdef __vita__
+	if (s_presentLutTexture != (TextureID)-1)
+	{
+		glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D, s_presentLutTexture);
+	}
+#endif
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, s_vram.texture);
 	glBindVertexArray(s_vramQuadVAO);
 	NativeRenderer_DrawTriangles(0, 2);
+}
+
+internal void NativeRenderer_RestoreBlendState(BlendMode blendMode, int mixedMode)
+{
+	if (mixedMode)
+		NativeRenderer_SetMixedSTPBlendMode(blendMode);
+	else
+		NativeRenderer_SetBlendMode(blendMode);
 }
 
 internal void NativeRenderer_LoadRenderTargetFromVRAM(struct NativeRenderTarget *target, int x, int y, int logicalWidth, int logicalHeight)
@@ -1006,9 +1200,10 @@ internal void NativeRenderer_LoadRenderTargetFromVRAM(struct NativeRenderTarget 
 	glDisable(GL_STENCIL_TEST);
 	glViewport(0, 0, target->width, target->height);
 	NativeRenderer_DrawVRAMRegion(x, y, logicalWidth, logicalHeight);
-	glClear(GL_STENCIL_BUFFER_BIT);
 #ifdef __vita__
-	glClear(GL_DEPTH_BUFFER_BIT);
+	glClear(GL_DEPTH_BUFFER_BIT | (s_stencilEverUsed ? GL_STENCIL_BUFFER_BIT : 0));
+#else
+	glClear(GL_STENCIL_BUFFER_BIT);
 #endif
 	if (previousStencilEnabled)
 	{
@@ -1031,14 +1226,7 @@ internal void NativeRenderer_LoadRenderTargetFromVRAM(struct NativeRenderTarget 
 	s_previousBlendMode = BM_NONE;
 	s_previousMixedSTPBlend = 0;
 	s_previousScissorState = 0;
-	if (previousMixedSTPBlend)
-	{
-		NativeRenderer_SetMixedSTPBlendMode(previousBlendMode);
-	}
-	else
-	{
-		NativeRenderer_SetBlendMode(previousBlendMode);
-	}
+	NativeRenderer_RestoreBlendState(previousBlendMode, previousMixedSTPBlend);
 	NativeRenderer_SetDepthState(previousDepthMode, previousDepthWrite);
 	NativeRenderer_SetScissorState(previousScissorState);
 }
@@ -1046,6 +1234,25 @@ internal void NativeRenderer_LoadRenderTargetFromVRAM(struct NativeRenderTarget 
 internal void NativeRenderer_ClearMainCpuDirty(void)
 {
 	s_mainCpuDirtyRectCount = 0;
+}
+
+int VitaCtrNativeRenderer_HasMainCpuVRAMDirty(void)
+{
+	return s_mainCpuDirtyRectCount > 0;
+}
+
+void VitaCtrNativeRenderer_SetFastBeginClear(u8 r, u8 g, u8 b)
+{
+#ifdef __vita__
+	s_fastBeginClearPending = 1;
+	s_fastBeginClearR = r;
+	s_fastBeginClearG = g;
+	s_fastBeginClearB = b;
+#else
+	(void)r;
+	(void)g;
+	(void)b;
+#endif
 }
 
 void VitaCtrNativeRenderer_DiscardMainCpuVRAM(void)
@@ -1167,10 +1374,7 @@ internal void NativeRenderer_ApplyMainCpuVRAMPage(int clipX, int clipY)
 	s_previousBlendMode = BM_NONE;
 	s_previousMixedSTPBlend = 0;
 	s_previousScissorState = 0;
-	if (previousMixedSTPBlend)
-		NativeRenderer_SetMixedSTPBlendMode(previousBlendMode);
-	else
-		NativeRenderer_SetBlendMode(previousBlendMode);
+	NativeRenderer_RestoreBlendState(previousBlendMode, previousMixedSTPBlend);
 	NativeRenderer_SetDepthState(previousDepthMode, previousDepthWrite);
 	NativeRenderer_SetScissorState(previousScissorState);
 	NativeRenderer_SetViewPort(0, 0, s_mainRenderTarget.width, s_mainRenderTarget.height);
@@ -1332,6 +1536,7 @@ internal void NativeRenderer_GpuPackTextureToVRAM(TextureID sourceTexture, int x
 #ifdef __vita__
 global_variable GTEShader s_gteShaderVariants[4][NATIVE_PSX_SHADER_VARIANT_COUNT];
 global_variable GTEShader s_gteCachedP4ShaderVariants[NATIVE_PSX_SHADER_VARIANT_COUNT];
+global_variable GTEShader s_gteCachedP4FullyOpaqueShaderVariants[3];
 global_variable GTEShader s_gteFullyOpaqueShaderVariants[2][3];
 global_variable GTEShader s_gteUntexturedShaderVariants[3];
 #else
@@ -1374,6 +1579,13 @@ internal void NativeRenderer_DestroyPSXShaders(void)
 			glDeleteProgram(s_gteCachedP4ShaderVariants[variant].shader);
 		}
 	}
+	for (int variant = 0; variant < 3; variant++)
+	{
+		if (s_gteCachedP4FullyOpaqueShaderVariants[variant].shader != 0)
+		{
+			glDeleteProgram(s_gteCachedP4FullyOpaqueShaderVariants[variant].shader);
+		}
+	}
 	for (int format = TF_4_BIT; format <= TF_8_BIT; format++)
 	{
 		for (int variant = 0; variant < 3; variant++)
@@ -1399,11 +1611,11 @@ internal void NativeRenderer_DestroyPSXShaders(void)
 #ifdef __vita__
 #define GPU_SAMPLE_TEXTURE_4BIT_FUNC                                                                                \
 	"\tvec2 samplePSX(vec2 tc) {\n"                                                                               \
-	"\t\tvec2 texel = floor(tc + vec2(0.5));\n"                                                             \
+	"\t\tvec2 texel = clamp(floor(tc + vec2(0.5)), vec2(0.0), vec2(255.0));\n"                                  \
 	"\t\tfloat texelX = texel.x;\n"                                                                            \
 	"\t\tfloat lanePhase = fract(texelX * 0.25);\n"                                                        \
-	"\t\tfloat highByte = step(0.5, lanePhase);\n"                                                        \
-	"\t\tfloat highNibbleSel = step(0.5, fract(texelX * 0.5));\n"                                     \
+	"\t\tfloat highByte = step(0.375, lanePhase);\n"                                                       \
+	"\t\tfloat highNibbleSel = step(0.25, fract(texelX * 0.5));\n"                                         \
 	"\t\tvec2 packedPixel = v_page_clut.xy + vec2(floor(texelX * 0.25), texel.y);\n"                      \
 	"\t\tvec2 packedRg = VRAM((packedPixel + vec2(0.5)) * c_VRAMTexel);\n"                              \
 	"\t\tfloat packedByte = floor(mix(packedRg.x, packedRg.y, highByte) * 255.0 + 0.5);\n"                 \
@@ -1431,8 +1643,10 @@ internal void NativeRenderer_DestroyPSXShaders(void)
 #ifdef __vita__
 #define GPU_SAMPLE_TEXTURE_8BIT_FUNC                                                                                \
 	"\tvec2 samplePSX(vec2 tc) {\n"                                                                               \
-	"\t\tfloat highByte = step(0.5, fract(tc.x * 0.5 + 0.25));\n"                                      \
-	"\t\tvec2 packedRg = VRAM((v_page_clut.xy + vec2(tc.x * 0.5 + 0.25, tc.y + 0.5)) * c_VRAMTexel);\n" \
+	"\t\tvec2 texel = clamp(floor(tc + vec2(0.5)), vec2(0.0), vec2(255.0));\n"                                  \
+	"\t\tfloat highByte = step(0.25, fract(texel.x * 0.5));\n"                                             \
+	"\t\tvec2 packedPixel = v_page_clut.xy + vec2(floor(texel.x * 0.5), texel.y);\n"                       \
+	"\t\tvec2 packedRg = VRAM((packedPixel + vec2(0.5)) * c_VRAMTexel);\n"                                 \
 	"\t\tfloat paletteIndex = floor(mix(packedRg.x, packedRg.y, highByte) * 255.0 + 0.5);\n"              \
 	"\t\treturn samplePSXPalette(paletteIndex);\n"                                                        \
 	"\t}\n"
@@ -1451,9 +1665,10 @@ internal void NativeRenderer_DestroyPSXShaders(void)
 #endif
 
 #ifdef __vita__
-#define GPU_SAMPLE_TEXTURE_16BIT_FUNC                                                       \
-	"	vec2 samplePSX(vec2 tc) {\n"                                                          \
-	"\t\treturn VRAM((v_page_clut.xy + tc + vec2(0.5)) * c_VRAMTexel);\n"             \
+#define GPU_SAMPLE_TEXTURE_16BIT_FUNC                                                                       \
+	"	vec2 samplePSX(vec2 tc) {\n"                                                                      \
+	"\t\tvec2 texel = clamp(floor(tc + vec2(0.5)), vec2(0.0), vec2(255.0));\n"                          \
+	"\t\treturn VRAM((v_page_clut.xy + texel + vec2(0.5)) * c_VRAMTexel);\n"                            \
 	"	}\n"
 #else
 #define GPU_SAMPLE_TEXTURE_16BIT_FUNC                    \
@@ -1558,7 +1773,7 @@ internal void NativeRenderer_DestroyPSXShaders(void)
 #define GPU_PSX_BLEND_APPLY                                                                        \
 	"#ifdef PSX_BLEND_AVERAGE\n		gl_FragColor.a = (127.0 + gl_FragColor.a) / 255.0;\n#endif\n" \
 	"#ifdef PSX_BLEND_QUARTER\n		gl_FragColor.rgb *= 0.25;\n#endif\n"                              \
-	"#ifdef PSX_MIXED_AVERAGE\n		gl_FragColor.rgb *= 1.0 - sampledStp * 0.5;\n		gl_FragColor.a *= 0.5;\n#endif\n" \
+	"#ifdef PSX_MIXED_AVERAGE\n		gl_FragColor.rgb *= 1.0 - sampledStp * 0.5;\n		gl_FragColor.a *= (128.0 / 255.0);\n#endif\n" \
 	"#ifdef PSX_MIXED_QUARTER\n		gl_FragColor.rgb *= 1.0 - sampledStp * 0.75;\n#endif\n"
 #else
 #define GPU_PSX_BLEND_APPLY
@@ -1640,24 +1855,23 @@ global_variable const char *gte_shader_cached_p4 =
     "\tuniform sampler2D s_texture;\n"
     "\tuniform float psxDrawMaskSet;\n"
     "\tuniform float psxTextureOutputStp;\n"
-    "\tfloat sampledStp = 0.0;\n"
-    "\tbool discardCachedP4(float visible, float stpClass) {\n"
-    "\t\tif (visible < 0.5) { return true; }\n"
-    "#ifdef PSX_PASS_NON_STP\n\t\tif (stpClass >= 0.5) { return true; }\n#endif\n"
-    "#ifdef PSX_PASS_STP\n\t\tif (stpClass < 0.5) { return true; }\n#endif\n"
-    "\t\treturn false;\n"
-    "\t}\n"
-    "\tvec4 nearestTextureSample(vec2 P) {\n"
-    "\t\tvec2 texel = floor(P + vec2(0.5));\n"
-    "\t\tvec4 t = texture2D(s_texture, (texel + vec2(0.5)) * (1.0 / 256.0));\n"
-    "\t\tfloat visible = step(0.25, t.a);\n"
-    "\t\tsampledStp = step(0.75, t.a);\n"
-    "\t\tif (discardCachedP4(visible, sampledStp)) { discard; }\n"
-    "\t\tt.a = 1.0;\n"
-    "\t\treturn t;\n"
-    "\t}\n"
     "\tvoid main() {\n"
-    "\t\tvec4 color = nearestTextureSample(v_texcoord.xy);\n"
+    /* Non-dependent fetch pre-divided in vertex shader (v_texcoord.zw) with
+     * GL_NEAREST + GL_CLAMP_TO_EDGE: avoids SGX543 dependent-fetch stalls and
+     * kills transparent smoke borders in a single instruction before ALU. */
+    "\t\tvec4 color = texture2D(s_texture, v_texcoord.zw);\n"
+    "#ifdef PSX_FULLY_OPAQUE\n"
+    "\t\tfloat sampledStp = step(0.75, color.a);\n"
+    "#elif defined(PSX_PASS_STP)\n"
+    "\t\tif (color.a < 0.75) { discard; }\n"
+    "\t\tfloat sampledStp = 1.0;\n"
+    "#elif defined(PSX_PASS_NON_STP)\n"
+    "\t\tif (color.a < 0.25 || color.a >= 0.75) { discard; }\n"
+    "\t\tfloat sampledStp = 0.0;\n"
+    "#else\n"
+    "\t\tif (color.a < 0.25) { discard; }\n"
+    "\t\tfloat sampledStp = step(0.75, color.a);\n"
+    "#endif\n"
     GPU_PSX_FRAGMENT_OUTPUT
     GPU_PSX_BLEND_APPLY
     "\t}\n";
@@ -1722,7 +1936,8 @@ const char *gte_shader_32_rgba = "	uniform sampler2D s_texture;\n"
 #ifdef __vita__
 #define GTE_ORDER_DEPTH_ATTRIBUTE   "\tattribute float a_orderDepth;\n"
 #define GTE_PERSPECTIVE_CORRECTION                                                                 \
-	"\tgl_Position = Projection * vec4(a_position.xy, 0.0, 1.0);\n"                           \
+	"\tvec2 subpixelPos = a_position.xy + a_extra.zw * (1.0 / 64.0);\n"                        \
+	"\tgl_Position = Projection * vec4(subpixelPos, 0.0, 1.0);\n"                              \
 	"\tgl_Position.z = 1.0 - a_orderDepth * (2.0 / 65535.0);\n"
 #else
 #define GTE_ORDER_DEPTH_ATTRIBUTE   ""
@@ -1745,6 +1960,12 @@ const char *gte_shader_32_rgba = "	uniform sampler2D s_texture;\n"
 	"\t\tv_page_clut.zw += c_UVFudge;\n"
 #endif
 
+#ifdef __vita__
+#define GTE_CACHED_UV_SETUP "\t\tv_texcoord.zw = (v_texcoord.xy + vec2(0.5)) * (1.0 / 256.0);\n"
+#else
+#define GTE_CACHED_UV_SETUP ""
+#endif
+
 #define GTE_VERTEX_SHADER                                                                                          \
 	"	attribute vec4 a_position;\n"                                                                                \
 	"	attribute vec4 a_texcoord; // uv, color multiplier, dither\n"                                                \
@@ -1757,6 +1978,7 @@ const char *gte_shader_32_rgba = "	uniform sampler2D s_texture;\n"
 	"		v_ditherCoord = a_position.xy;\n"                                                                           \
 	"		v_texcoord = a_texcoord;\n"                                                                                 \
 	"		v_texcoord.xy += a_extra.xy * 0.5;\n"                                                                       \
+	GTE_CACHED_UV_SETUP                                                                                               \
 	"		v_color = a_color;\n"                                                                                       \
 	"		v_color.xyz *= a_texcoord.z;\n"                                                                             \
 	GTE_PAGE_CLUT_SETUP GTE_PERSPECTIVE_CORRECTION "		v_z = (gl_Position.z - 40.0) * 0.005;\n" \
@@ -2053,6 +2275,11 @@ internal void NativeRenderer_InitialisePSXShaders(void)
 	{
 		NativeRenderer_CompilePSXShader(&s_gteCachedP4ShaderVariants[variant], gte_shader_cached_p4, variantDefines[variant]);
 	}
+	for (int variant = 0; variant < 3; variant++)
+	{
+		NativeRenderer_CompilePSXShader(&s_gteCachedP4FullyOpaqueShaderVariants[variant], gte_shader_cached_p4,
+		                                fullyOpaqueVariantDefines[variant]);
+	}
 	for (int format = TF_4_BIT; format <= TF_8_BIT; format++)
 	{
 		for (int variant = 0; variant < 3; variant++)
@@ -2296,6 +2523,28 @@ global_variable const char *ctr_vram_upload_shader = "#ifdef VERTEX\n"
                                                     "varying vec2 v_uv;\n"
                                                     "void main() { gl_FragColor = texture2D(s_src, v_uv); }\n"
                                                     "#endif\n";
+
+global_variable const char *ctr_vram_blit_shader = "#ifdef VERTEX\n"
+                                                   "attribute vec2 a_position;\n"
+                                                   "uniform vec4 targetRect;\n"
+                                                   "uniform vec4 sourceRect;\n"
+                                                   "varying vec2 v_uv;\n"
+                                                   "void main() {\n"
+                                                   "    vec2 q = a_position * 0.5 + 0.5;\n"
+                                                   "    v_uv = sourceRect.xy + q * sourceRect.zw;\n"
+                                                   "    gl_Position = vec4(targetRect.xy + q * targetRect.zw, 0.0, 1.0);\n"
+                                                   "}\n"
+                                                   "#endif\n"
+                                                   "#ifdef FRAGMENT\n"
+                                                   "uniform sampler2D s_src;\n"
+                                                   "uniform float setMsb;\n"
+                                                   "varying vec2 v_uv;\n"
+                                                   "void main() {\n"
+                                                   "    vec4 c = texture2D(s_src, v_uv);\n"
+                                                   "    c.g += setMsb * step(c.g, 0.499) * (128.0 / 255.0);\n"
+                                                   "    gl_FragColor = c;\n"
+                                                   "}\n"
+                                                   "#endif\n";
 #endif
 
 internal void NativeRenderer_InitVRAMPipelines(void)
@@ -2359,6 +2608,15 @@ internal void NativeRenderer_InitVRAMPipelines(void)
 	glUseProgram(s_vramUploadShader);
 	glUniform1i(glGetUniformLocation(s_vramUploadShader, "s_src"), 0);
 	s_vramUploadRectLoc = glGetUniformLocation(s_vramUploadShader, "targetRect");
+	s_vramBlitShader = NativeRenderer_Shader_Compile(ctr_vram_blit_shader, false, NULL);
+	if (s_vramBlitShader != 0)
+	{
+		glUseProgram(s_vramBlitShader);
+		glUniform1i(glGetUniformLocation(s_vramBlitShader, "s_src"), 0);
+		s_vramBlitTargetRectLoc = glGetUniformLocation(s_vramBlitShader, "targetRect");
+		s_vramBlitSourceRectLoc = glGetUniformLocation(s_vramBlitShader, "sourceRect");
+		s_vramBlitSetMsbLoc = glGetUniformLocation(s_vramBlitShader, "setMsb");
+	}
 	glUseProgram(0);
 #endif
 
@@ -2398,18 +2656,32 @@ int NativeRenderer_InitialisePSX(void)
 	s_vram.cpuDirtyRects[0].w = VRAM_WIDTH;
 	s_vram.cpuDirtyRects[0].h = VRAM_HEIGHT;
 	s_vram.cpuDirtyRectCount = 1;
-	SDL_memset(s_vram.gpuNewerTiles, 0, sizeof(s_vram.gpuNewerTiles));
+	SDL_memset(s_vram.gpuNewerRows, 0, sizeof(s_vram.gpuNewerRows));
 #ifdef __vita__
 	SDL_memset(s_p4Cache, 0, sizeof(s_p4Cache));
+	memset(s_p4Hash, 0xff, sizeof(s_p4Hash));
+	s_p4HashDirty = 0;
+	s_p4CacheHighWater = 0;
 	s_p4CacheUseCounter = 0;
 	s_p4FrameSerial = 1;
 	s_p4LastLookupIndex = -1;
 	s_p4LastLookupKey = 0xffffffffu;
+	SDL_memset(s_p8Cache, 0, sizeof(s_p8Cache));
+	memset(s_p8Hash, 0xff, sizeof(s_p8Hash));
+	s_p8HashDirty = 0;
+	s_p8CacheHighWater = 0;
+	s_p8CacheUseCounter = 0;
+	s_p8LastLookupIndex = -1;
+	s_p8LastLookupKey = 0xffffffffu;
 	SDL_memset(s_paletteCacheGeneration, 0, sizeof(s_paletteCacheGeneration));
+	SDL_memset(s_paletteCacheGenerationHi, 0, sizeof(s_paletteCacheGenerationHi));
 	SDL_memset(s_paletteCacheProperties, 0, sizeof(s_paletteCacheProperties));
 	for (int row = 0; row < VRAM_HEIGHT; row++)
 	{
-		s_paletteRowGeneration[row] = 1;
+		for (int quadrant = 0; quadrant < NATIVE_PALETTE_QUADRANT_COUNT; quadrant++)
+		{
+			s_paletteRowGeneration[row][quadrant] = 1;
+		}
 	}
 #endif
     NativeRenderer_InitRG8LUT();
@@ -2418,7 +2690,14 @@ int NativeRenderer_InitialisePSX(void)
     NativeRenderer_InitVRAMPipelines();
 
 	glDepthFunc(GL_LEQUAL);
+#ifdef __vita__
+	glDisable(GL_STENCIL_TEST);
+	s_previousStencilMode = 0;
+	s_stencilEverUsed = 0;
+	s_fastBeginClearPending = 0;
+#else
 	glEnable(GL_STENCIL_TEST);
+#endif
 #ifndef __vita__
 	glBlendColor(0.5f, 0.5f, 0.5f, 0.25f);
 #endif
@@ -2555,13 +2834,26 @@ void NativeRenderer_SetupClipMode(const RECT16 *rect, const DISPENV *displayEnv,
 
 	// [A] isinterlaced dirty hack for widescreen
 #ifdef __vita__
+	const DRAWENV *renderDraw = NativeGpu_GetRenderDrawEnv();
 	const int displayW = s_mainRenderTarget.logicalWidth > 0 ? s_mainRenderTarget.logicalWidth : displayEnv->disp.w;
 	const int displayH = s_mainRenderTarget.logicalHeight > 0 ? s_mainRenderTarget.logicalHeight : displayEnv->disp.h;
+	int displayX = displayEnv->disp.x;
+	int displayY = displayEnv->disp.y;
+	if (renderDraw->clip.w > 0 && renderDraw->clip.h > 0 &&
+	    rect->x >= renderDraw->clip.x && rect->y >= renderDraw->clip.y &&
+	    rect->x + rect->w <= renderDraw->clip.x + displayW &&
+	    rect->y + rect->h <= renderDraw->clip.y + displayH)
+	{
+		displayX = renderDraw->clip.x;
+		displayY = renderDraw->clip.y;
+	}
 #else
 	const int displayW = displayEnv->disp.w;
 	const int displayH = displayEnv->disp.h;
+	const int displayX = displayEnv->disp.x;
+	const int displayY = displayEnv->disp.y;
 #endif
-	const bool scissorOn = enable && (displayEnv->isinter || (rect->x - displayEnv->disp.x > 0 || rect->y - displayEnv->disp.y > 0 ||
+	const bool scissorOn = enable && (displayEnv->isinter || (rect->x - displayX > 0 || rect->y - displayY > 0 ||
 	                                                          rect->w < displayW || rect->h < displayH));
 
 	NativeRenderer_SetScissorState(scissorOn);
@@ -2571,8 +2863,6 @@ void NativeRenderer_SetupClipMode(const RECT16 *rect, const DISPENV *displayEnv,
 		return;
 	}
 
-	const int displayX = displayEnv->disp.x;
-	const int displayY = displayEnv->disp.y;
 	const int clipRight = rect->x + rect->w;
 	const int clipBottom = rect->y + rect->h;
 	const int displayRight = displayX + displayW;
@@ -2647,7 +2937,17 @@ void NativeRenderer_SetTexture(TextureID texture, TexFormat texFormat, int semiT
 	GTEShader *shader;
 	if (cachedP4)
 	{
-		shader = &s_gteCachedP4ShaderVariants[variant];
+		if (textureFullyOpaque && semiTransPass != 3)
+		{
+			const int opaqueVariant = blendMode == BM_AVERAGE              ? NATIVE_PSX_SHADER_OPAQUE_AVERAGE
+			                          : blendMode == BM_ADD_QUATER_SOURCE ? NATIVE_PSX_SHADER_OPAQUE_QUARTER
+			                                                               : NATIVE_PSX_SHADER_OPAQUE;
+			shader = &s_gteCachedP4FullyOpaqueShaderVariants[opaqueVariant];
+		}
+		else
+		{
+			shader = &s_gteCachedP4ShaderVariants[variant];
+		}
 	}
 	else if (!textured)
 	{
@@ -2818,22 +3118,33 @@ internal int NativeRenderer_ClipVRAMRect(RECT16 *out, int x, int y, int w, int h
 	return 1;
 }
 
+internal u64 NativeRenderer_TileRowMask(int tileX0, int tileX1)
+{
+	const int count = tileX1 - tileX0 + 1;
+	if (count <= 0)
+	{
+		return 0ull;
+	}
+	const u64 bits = (count >= 64) ? ~0ull : ((1ull << count) - 1ull);
+	return bits << tileX0;
+}
+
 #ifdef __vita__
 internal int NativeRenderer_HasGpuNewerVRAMTiles(int x, int y, int w, int h)
 {
-	const int tileX0 = x / NATIVE_VRAM_TILE_SIZE;
-	const int tileY0 = y / NATIVE_VRAM_TILE_SIZE;
-	const int tileX1 = (x + w - 1) / NATIVE_VRAM_TILE_SIZE;
-	const int tileY1 = (y + h - 1) / NATIVE_VRAM_TILE_SIZE;
-	for (int tileY = tileY0; tileY <= tileY1; tileY++)
+	if (w <= 0 || h <= 0)
 	{
-		for (int tileX = tileX0; tileX <= tileX1; tileX++)
+		return 0;
+	}
+	const int tileX0 = x / NATIVE_VRAM_TILE_W;
+	const int tileX1 = (x + w - 1) / NATIVE_VRAM_TILE_W;
+	const u64 rowMask = NativeRenderer_TileRowMask(tileX0, tileX1);
+	const int yEnd = y + h;
+	for (int row = y; row < yEnd; row++)
+	{
+		if ((s_vram.gpuNewerRows[row] & rowMask) != 0)
 		{
-			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
-			if ((s_vram.gpuNewerTiles[tileIndex >> 5] & (1u << (tileIndex & 31))) != 0)
-			{
-				return 1;
-			}
+			return 1;
 		}
 	}
 	return 0;
@@ -2861,25 +3172,102 @@ internal void NativeRenderer_InvalidatePaletteCacheRows(const RECT16 *rect)
 {
 	const int rowStart = rect->y < 0 ? 0 : rect->y;
 	const int rowEnd = rect->y + rect->h > VRAM_HEIGHT ? VRAM_HEIGHT : rect->y + rect->h;
+	const int xStart = rect->x < 0 ? 0 : rect->x;
+	const int xEnd = rect->x + rect->w > VRAM_WIDTH ? VRAM_WIDTH : rect->x + rect->w;
+	if (xStart >= xEnd)
+	{
+		return;
+	}
+	const int qStart = xStart >> 8;
+	const int qEnd = (xEnd - 1) >> 8;
 	for (int row = rowStart; row < rowEnd; row++)
 	{
-		u32 generation = ++s_paletteRowGeneration[row];
-		if (generation == 0)
+		int wrapped = 0;
+		for (int q = qStart; q <= qEnd; q++)
 		{
-			s_paletteRowGeneration[row] = 1;
+			u32 generation = ++s_paletteRowGeneration[row][q];
+			if (generation == 0)
+			{
+				s_paletteRowGeneration[row][q] = 1;
+				wrapped = 1;
+			}
+		}
+		if (wrapped)
+		{
 			for (int clutX = 0; clutX < 64; clutX++)
 			{
 				const int clut = row * 64 + clutX;
 				s_paletteCacheGeneration[0][clut] = 0;
 				s_paletteCacheGeneration[1][clut] = 0;
+				s_paletteCacheGenerationHi[clut] = 0;
 			}
 		}
 	}
 }
 
+internal int NativeRenderer_VRAMRectOverlapsWrapped(const RECT16 *rect, int x, int y, int w, int h)
+{
+	const int firstW = (x + w <= VRAM_WIDTH) ? w : (VRAM_WIDTH - x);
+	RECT16 part1 = {(s16)x, (s16)y, (s16)firstW, (s16)h};
+	if (NativeRenderer_VRAMRectsOverlap(rect, &part1))
+	{
+		return 1;
+	}
+	if (firstW < w)
+	{
+		RECT16 part2 = {0, (s16)y, (s16)(w - firstW), (s16)h};
+		return NativeRenderer_VRAMRectsOverlap(rect, &part2);
+	}
+	return 0;
+}
+
+internal int NativeRenderer_HasGpuNewerVRAMWrapped(int x, int y, int w, int h)
+{
+	const int firstW = (x + w <= VRAM_WIDTH) ? w : (VRAM_WIDTH - x);
+	if (NativeRenderer_HasGpuNewerVRAMTiles(x, y, firstW, h))
+	{
+		return 1;
+	}
+	if (firstW < w)
+	{
+		return NativeRenderer_HasGpuNewerVRAMTiles(0, y, w - firstW, h);
+	}
+	return 0;
+}
+
+internal int NativeRenderer_VRAMRectOverlapsClut256(const RECT16 *rect, int x, int y)
+{
+	const int firstW = (x + 256 <= VRAM_WIDTH) ? 256 : (VRAM_WIDTH - x);
+	RECT16 part1 = {(s16)x, (s16)y, (s16)firstW, 1};
+	if (NativeRenderer_VRAMRectsOverlap(rect, &part1))
+	{
+		return 1;
+	}
+	if (firstW < 256)
+	{
+		RECT16 part2 = {0, (s16)((y + 1) & (VRAM_HEIGHT - 1)), (s16)(256 - firstW), 1};
+		return NativeRenderer_VRAMRectsOverlap(rect, &part2);
+	}
+	return 0;
+}
+
+internal int NativeRenderer_HasGpuNewerClut256(int x, int y)
+{
+	const int firstW = (x + 256 <= VRAM_WIDTH) ? 256 : (VRAM_WIDTH - x);
+	if (NativeRenderer_HasGpuNewerVRAMTiles(x, y, firstW, 1))
+	{
+		return 1;
+	}
+	if (firstW < 256)
+	{
+		return NativeRenderer_HasGpuNewerVRAMTiles(0, (y + 1) & (VRAM_HEIGHT - 1), 256 - firstW, 1);
+	}
+	return 0;
+}
+
 internal void NativeRenderer_InvalidateP4CacheRect(const RECT16 *rect)
 {
-	for (int cacheIndex = 0; cacheIndex < NATIVE_P4_CACHE_CAPACITY; cacheIndex++)
+	for (int cacheIndex = 0; cacheIndex < s_p4CacheHighWater; cacheIndex++)
 	{
 		struct NativeP4CacheEntry *entry = &s_p4Cache[cacheIndex];
 		if (!entry->occupied)
@@ -2909,6 +3297,38 @@ internal void NativeRenderer_InvalidateP4CacheRect(const RECT16 *rect)
 			}
 		}
 	}
+
+	for (int cacheIndex = 0; cacheIndex < s_p8CacheHighWater; cacheIndex++)
+	{
+		struct NativeP4CacheEntry *entry = &s_p8Cache[cacheIndex];
+		if (!entry->occupied)
+		{
+			continue;
+		}
+
+		const int pageX = (entry->page & 15) * 64;
+		const int pageY = (entry->page >> 4) * 256;
+		const int clutX = (entry->clut & 0x3f) << 4;
+		const int clutY = entry->clut >> 6;
+		if (NativeRenderer_VRAMRectOverlapsWrapped(rect, pageX, pageY, 128, 256))
+		{
+			if (++entry->pageVersion == 0)
+			{
+				entry->pageVersion = 1;
+				entry->bufferPageVersion[0] = 0;
+				entry->bufferPageVersion[1] = 0;
+			}
+		}
+		if (NativeRenderer_VRAMRectOverlapsClut256(rect, clutX, clutY))
+		{
+			if (++entry->paletteVersion == 0)
+			{
+				entry->paletteVersion = 1;
+				entry->bufferPaletteVersion[0] = 0;
+				entry->bufferPaletteVersion[1] = 0;
+			}
+		}
+	}
 }
 
 internal int NativeRenderer_EnsureP4Buffer(struct NativeP4CacheEntry *entry, int bufferIndex)
@@ -2928,8 +3348,8 @@ internal int NativeRenderer_EnsureP4Buffer(struct NativeP4CacheEntry *entry, int
 	glBindTexture(GL_TEXTURE_2D, entry->texture[bufferIndex]);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	s_lastBoundTexture = (TextureID)-1;
 	return 1;
 }
@@ -2938,9 +3358,19 @@ internal void NativeRenderer_UpdateP4Buffer(struct NativeP4CacheEntry *entry, in
 {
 	u8 *paletteOut = s_p4UploadData;
 	const u16 *palette = s_vram.cpuPixels + (size_t)clutRect->y * VRAM_WIDTH + clutRect->x;
+	u16 palVis = 0;
+	u16 palStp = 0;
 	for (int colorIndex = 0; colorIndex < 16; colorIndex++)
 	{
 		const u16 color = palette[colorIndex];
+		if (color != 0)
+		{
+			palVis |= (u16)(1u << colorIndex);
+			if ((color & 0x8000u) != 0)
+			{
+				palStp |= (u16)(1u << colorIndex);
+			}
+		}
 		u8 r = (u8)(color & 31);
 		u8 g = (u8)((color >> 5) & 31);
 		u8 b = (u8)((color >> 10) & 31);
@@ -2958,16 +3388,33 @@ internal void NativeRenderer_UpdateP4Buffer(struct NativeP4CacheEntry *entry, in
 		paletteOut[colorIndex * 4 + 3] = color == 0 ? 0 : (color & 0x8000) != 0 ? 255 : 128;
 	}
 
+	SDL_memset(entry->visibleBlockMask, 0, sizeof(entry->visibleBlockMask));
+	SDL_memset(entry->stpBlockMask, 0, sizeof(entry->stpBlockMask));
 	u8 *indicesOut = s_p4UploadData + NATIVE_P4_PALETTE_BYTES;
 	for (int row = 0; row < TPAGE_HEIGHT; row++)
 	{
-		const u8 *src = (const u8 *)(s_vram.cpuPixels + (size_t)(pageRect->y + row) * VRAM_WIDTH + pageRect->x);
-		u8 *dst = indicesOut + row * (TPAGE_WIDTH / 2);
-		for (int packedIndex = 0; packedIndex < TPAGE_WIDTH / 2; packedIndex++)
+		const u32 *src32 = (const u32 *)(s_vram.cpuPixels + (size_t)(pageRect->y + row) * VRAM_WIDTH + pageRect->x);
+		u32 *dst32 = (u32 *)(indicesOut + row * (TPAGE_WIDTH / 2));
+		u64 visRow = 0;
+		u64 stpRow = 0;
+		for (int wordIndex = 0; wordIndex < (TPAGE_WIDTH / 2) / 4; wordIndex++)
 		{
-			const u8 packed = src[packedIndex];
-			dst[packedIndex] = (u8)((packed << 4) | (packed >> 4));
+			const u32 packed = src32[wordIndex];
+			dst32[wordIndex] = ((packed & 0x0f0f0f0fu) << 4) | ((packed >> 4) & 0x0f0f0f0fu);
+			const u32 lo = packed & 0xffffu;
+			const u32 hi = packed >> 16;
+			const u32 m0 = (1u << (lo & 15u)) | (1u << ((lo >> 4) & 15u)) |
+			               (1u << ((lo >> 8) & 15u)) | (1u << ((lo >> 12) & 15u));
+			const u32 m1 = (1u << (hi & 15u)) | (1u << ((hi >> 4) & 15u)) |
+			               (1u << ((hi >> 8) & 15u)) | (1u << ((hi >> 12) & 15u));
+			const int bx = wordIndex * 2;
+			if ((m0 & palVis) != 0) visRow |= 1ull << bx;
+			if ((m0 & palStp) != 0) stpRow |= 1ull << bx;
+			if ((m1 & palVis) != 0) visRow |= 1ull << (bx + 1);
+			if ((m1 & palStp) != 0) stpRow |= 1ull << (bx + 1);
 		}
+		entry->visibleBlockMask[row >> 2] |= visRow;
+		entry->stpBlockMask[row >> 2] |= stpRow;
 	}
 
 	glActiveTexture(GL_TEXTURE0);
@@ -3064,6 +3511,14 @@ TextureID NativeRenderer_GetCachedP4Texture(int page, int clut, int superTurboTi
 		}
 
 		const int entryIndex = (int)(entry - s_p4Cache);
+		if (entry->occupied)
+		{
+			s_p4HashDirty = 1;
+		}
+		if (entryIndex + 1 > s_p4CacheHighWater)
+		{
+			s_p4CacheHighWater = entryIndex + 1;
+		}
 		entry->page = (s16)page;
 		entry->clut = (u16)clut;
 		entry->superTurboTint = tint;
@@ -3103,33 +3558,263 @@ TextureID NativeRenderer_GetCachedP4Texture(int page, int clut, int superTurboTi
 	return (entry->texture[targetBuffer]);
 }
 
+internal void NativeRenderer_UpdateP8Buffer(struct NativeP4CacheEntry *entry, int bufferIndex,
+                                            int pageX, int pageY, int clutX, int clutY)
+{
+	u8 *paletteOut = s_p8UploadData;
+	u8 palClass[256];
+	const size_t clutBase = (size_t)clutY * VRAM_WIDTH + (size_t)clutX;
+	const size_t vramMask = (size_t)(VRAM_WIDTH * VRAM_HEIGHT - 1);
+	for (int colorIndex = 0; colorIndex < 256; colorIndex++)
+	{
+		const u16 color = s_vram.cpuPixels[(clutBase + (size_t)colorIndex) & vramMask];
+		palClass[colorIndex] = color == 0 ? 0u : ((color & 0x8000u) != 0 ? 3u : 1u);
+		u8 r = (u8)(color & 31);
+		u8 g = (u8)((color >> 5) & 31);
+		u8 b = (u8)((color >> 10) & 31);
+		if (entry->superTurboTint && color != 0)
+		{
+			const u8 luminance = r > g ? (r > b ? r : b) : (g > b ? g : b);
+			const int boosted = (luminance * 5 + 3) / 4;
+			r = (u8)((luminance * 3) / 10);
+			g = (u8)(boosted > 31 ? 31 : boosted);
+			b = (u8)(boosted + 2 > 31 ? 31 : boosted + 2);
+		}
+		paletteOut[colorIndex * 4 + 0] = (u8)(r << 3);
+		paletteOut[colorIndex * 4 + 1] = (u8)(g << 3);
+		paletteOut[colorIndex * 4 + 2] = (u8)(b << 3);
+		paletteOut[colorIndex * 4 + 3] = color == 0 ? 0 : (color & 0x8000) != 0 ? 255 : 128;
+	}
+
+	SDL_memset(entry->visibleBlockMask, 0, sizeof(entry->visibleBlockMask));
+	SDL_memset(entry->stpBlockMask, 0, sizeof(entry->stpBlockMask));
+	u8 *indicesOut = s_p8UploadData + NATIVE_P8_PALETTE_BYTES;
+	const int firstWords = (pageX + 128 <= VRAM_WIDTH) ? 128 : (VRAM_WIDTH - pageX);
+	const size_t firstBytes = (size_t)firstWords * 2;
+	const size_t secondBytes = TPAGE_WIDTH - firstBytes;
+	for (int row = 0; row < TPAGE_HEIGHT; row++)
+	{
+		const u16 *srcRow = s_vram.cpuPixels + (size_t)(pageY + row) * VRAM_WIDTH;
+		u8 *dst = indicesOut + (size_t)row * TPAGE_WIDTH;
+		memcpy(dst, srcRow + pageX, firstBytes);
+		if (secondBytes > 0)
+		{
+			memcpy(dst + firstBytes, srcRow, secondBytes);
+		}
+		u64 visRow = 0;
+		u64 stpRow = 0;
+		for (int bx = 0; bx < 64; bx++)
+		{
+			const u8 c = palClass[dst[bx * 4 + 0]] | palClass[dst[bx * 4 + 1]] |
+			             palClass[dst[bx * 4 + 2]] | palClass[dst[bx * 4 + 3]];
+			if ((c & 1u) != 0) visRow |= 1ull << bx;
+			if ((c & 2u) != 0) stpRow |= 1ull << bx;
+		}
+		entry->visibleBlockMask[row >> 2] |= visRow;
+		entry->stpBlockMask[row >> 2] |= stpRow;
+	}
+
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, entry->texture[bufferIndex]);
+	glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_PALETTE8_RGBA8_OES, TPAGE_WIDTH, TPAGE_HEIGHT, 0,
+	                       NATIVE_P8_UPLOAD_BYTES, s_p8UploadData);
+	s_lastBoundTexture = (TextureID)-1;
+	entry->bufferPageVersion[bufferIndex] = entry->pageVersion;
+	entry->bufferPaletteVersion[bufferIndex] = entry->paletteVersion;
+}
+
+TextureID NativeRenderer_GetCachedP8Texture(int page, int clut, int superTurboTint)
+{
+	if (page < 0 || page >= 32 || clut < 0)
+	{
+		return 0;
+	}
+
+	const int pageX = (page & 15) * 64;
+	const int pageY = (page >> 4) * 256;
+	const int clutX = (clut & 0x3f) << 4;
+	const int clutY = clut >> 6;
+	if (clutY < 0 || clutY >= VRAM_HEIGHT || clutX < 0 || clutX >= VRAM_WIDTH)
+	{
+		return 0;
+	}
+
+	const u8 tint = (u8)(superTurboTint != 0);
+	const u32 key = NativeRenderer_P4Key(page, clut, tint);
+	struct NativeP4CacheEntry *entry = NULL;
+	struct NativeP4CacheEntry *replacement = NULL;
+
+	if (s_p8LastLookupIndex >= 0 && s_p8LastLookupIndex < NATIVE_P8_CACHE_CAPACITY && s_p8LastLookupKey == key)
+	{
+		struct NativeP4CacheEntry *candidate = &s_p8Cache[s_p8LastLookupIndex];
+		if (candidate->occupied && candidate->page == page && candidate->clut == (u16)clut && candidate->superTurboTint == tint)
+		{
+			entry = candidate;
+		}
+	}
+
+	if (entry == NULL)
+	{
+		const int cacheIndex = NativeRenderer_FindP8Hash(key);
+		if (cacheIndex >= 0)
+		{
+			entry = &s_p8Cache[cacheIndex];
+			s_p8LastLookupIndex = cacheIndex;
+			s_p8LastLookupKey = key;
+		}
+	}
+
+	if (entry != NULL && entry->texture[entry->activeBuffer] != 0 &&
+	    entry->bufferPageVersion[entry->activeBuffer] == entry->pageVersion &&
+	    entry->bufferPaletteVersion[entry->activeBuffer] == entry->paletteVersion)
+	{
+		entry->lastUse = ++s_p8CacheUseCounter;
+		entry->lastUseFrame = s_p4FrameSerial;
+		return entry->texture[entry->activeBuffer];
+	}
+
+	if (NativeRenderer_HasGpuNewerVRAMWrapped(pageX, pageY, 128, 256) ||
+	    NativeRenderer_HasGpuNewerClut256(clutX, clutY))
+	{
+		return 0;
+	}
+
+	if (entry == NULL)
+	{
+		for (int cacheIndex = 0; cacheIndex < NATIVE_P8_CACHE_CAPACITY; cacheIndex++)
+		{
+			struct NativeP4CacheEntry *candidate = &s_p8Cache[cacheIndex];
+			if (!candidate->occupied)
+			{
+				if (replacement == NULL || replacement->occupied)
+				{
+					replacement = candidate;
+				}
+			}
+			else if ((candidate->lastUseFrame + 2u < s_p4FrameSerial) &&
+			         (replacement == NULL || (replacement->occupied && candidate->lastUse < replacement->lastUse)))
+			{
+				replacement = candidate;
+			}
+		}
+	}
+
+	if (entry == NULL)
+	{
+		entry = replacement;
+		if (entry == NULL)
+		{
+			return 0;
+		}
+
+		const int entryIndex = (int)(entry - s_p8Cache);
+		if (entry->occupied)
+		{
+			s_p8HashDirty = 1;
+		}
+		if (entryIndex + 1 > s_p8CacheHighWater)
+		{
+			s_p8CacheHighWater = entryIndex + 1;
+		}
+		entry->page = (s16)page;
+		entry->clut = (u16)clut;
+		entry->superTurboTint = tint;
+		entry->occupied = true;
+		if (++entry->pageVersion == 0)
+			entry->pageVersion = 1;
+		if (++entry->paletteVersion == 0)
+			entry->paletteVersion = 1;
+		s_p8LastLookupIndex = entryIndex;
+		s_p8LastLookupKey = key;
+		NativeRenderer_InsertP8Hash(key, entryIndex);
+	}
+
+	entry->lastUse = ++s_p8CacheUseCounter;
+	entry->lastUseFrame = s_p4FrameSerial;
+
+	int targetBuffer = entry->activeBuffer ^ 1;
+	if (entry->texture[entry->activeBuffer] == 0)
+	{
+		targetBuffer = entry->activeBuffer;
+	}
+	if (entry->bufferWriteFrame[targetBuffer] == s_p4FrameSerial)
+	{
+		targetBuffer ^= 1;
+		if (entry->bufferWriteFrame[targetBuffer] == s_p4FrameSerial)
+		{
+			return 0;
+		}
+	}
+	if (!NativeRenderer_EnsureP4Buffer(entry, targetBuffer))
+	{
+		return 0;
+	}
+	NativeRenderer_UpdateP8Buffer(entry, targetBuffer, pageX, pageY, clutX, clutY);
+	entry->bufferWriteFrame[targetBuffer] = s_p4FrameSerial;
+	entry->activeBuffer = (u8)targetBuffer;
+	return entry->texture[targetBuffer];
+}
+
+const u64 *NativeRenderer_GetCachedTextureBlockMask(TexFormat format, int page, int clut, int superTurboTint, int stpOnly)
+{
+	if (format == TF_8_BIT)
+	{
+		if (NativeRenderer_GetCachedP8Texture(page, clut, superTurboTint) == 0 ||
+		    s_p8LastLookupIndex < 0 || s_p8LastLookupIndex >= NATIVE_P8_CACHE_CAPACITY)
+		{
+			return NULL;
+		}
+		const struct NativeP4CacheEntry *entry = &s_p8Cache[s_p8LastLookupIndex];
+		return stpOnly ? entry->stpBlockMask : entry->visibleBlockMask;
+	}
+	if (format == TF_4_BIT)
+	{
+		if (NativeRenderer_GetCachedP4Texture(page, clut, superTurboTint) == 0 ||
+		    s_p4LastLookupIndex < 0 || s_p4LastLookupIndex >= NATIVE_P4_CACHE_CAPACITY)
+		{
+			return NULL;
+		}
+		const struct NativeP4CacheEntry *entry = &s_p4Cache[s_p4LastLookupIndex];
+		return stpOnly ? entry->stpBlockMask : entry->visibleBlockMask;
+	}
+	return NULL;
+}
+
 int NativeRenderer_GetPaletteProperties(TexFormat format, int clut)
 {
 	const int formatIndex = format == TF_4_BIT ? 0 : format == TF_8_BIT ? 1 : -1;
 	const int width = formatIndex == 0 ? 16 : formatIndex == 1 ? 256 : 0;
 	const int x = (clut & 0x3f) << 4;
 	const int y = clut >> 6;
-	if (formatIndex < 0 || clut < 0 || clut >= NATIVE_PALETTE_CLUT_COUNT || y < 0 || y >= VRAM_HEIGHT || x < 0 || x + width > VRAM_WIDTH)
+	if (formatIndex < 0 || clut < 0 || clut >= NATIVE_PALETTE_CLUT_COUNT || y < 0 || y >= VRAM_HEIGHT || x < 0)
 	{
 		return NATIVE_PALETTE_HAS_TRANSPARENT | NATIVE_PALETTE_HAS_OPAQUE | NATIVE_PALETTE_HAS_STP;
 	}
 
-	const u32 generation = s_paletteRowGeneration[y];
-	if (s_paletteCacheGeneration[formatIndex][clut] == generation)
+	const int q0 = x >> 8;
+	const int y1 = (x + width <= VRAM_WIDTH) ? y : ((y + 1) & (VRAM_HEIGHT - 1));
+	const int q1 = ((x + width - 1) & (VRAM_WIDTH - 1)) >> 8;
+	const u32 gen0 = s_paletteRowGeneration[y][q0];
+	const u32 gen1 = s_paletteRowGeneration[y1][q1];
+	if (s_paletteCacheGeneration[formatIndex][clut] == gen0 &&
+	    (formatIndex == 0 || s_paletteCacheGenerationHi[clut] == gen1))
 	{
 		return s_paletteCacheProperties[formatIndex][clut];
 	}
 
-	if (NativeRenderer_HasGpuNewerVRAMTiles(x, y, width, 1))
+	const int firstWidth = (x + width <= VRAM_WIDTH) ? width : (VRAM_WIDTH - x);
+	const int secondWidth = width - firstWidth;
+	if (NativeRenderer_HasGpuNewerVRAMTiles(x, y, firstWidth, 1) ||
+	    (secondWidth > 0 && NativeRenderer_HasGpuNewerVRAMTiles(0, y1, secondWidth, 1)))
 	{
 		return NATIVE_PALETTE_HAS_TRANSPARENT | NATIVE_PALETTE_HAS_OPAQUE | NATIVE_PALETTE_HAS_STP;
 	}
 
 	int properties = 0;
-	const u16 *palette = s_vram.cpuPixels + y * VRAM_WIDTH + x;
-	for (int colorIndex = 0; colorIndex < width; colorIndex++)
+	const u16 *rowBase = s_vram.cpuPixels + (size_t)y * VRAM_WIDTH;
+	for (int colorIndex = 0; colorIndex < firstWidth; colorIndex++)
 	{
-		const u16 color = palette[colorIndex];
+		const u16 color = rowBase[x + colorIndex];
 		if (color == 0)
 		{
 			properties |= NATIVE_PALETTE_HAS_TRANSPARENT;
@@ -3147,9 +3832,38 @@ int NativeRenderer_GetPaletteProperties(TexFormat format, int clut)
 			break;
 		}
 	}
+	if (secondWidth > 0 &&
+	    properties != (NATIVE_PALETTE_HAS_TRANSPARENT | NATIVE_PALETTE_HAS_OPAQUE | NATIVE_PALETTE_HAS_STP))
+	{
+		const u16 *nextRowBase = s_vram.cpuPixels + (size_t)y1 * VRAM_WIDTH;
+		for (int colorIndex = 0; colorIndex < secondWidth; colorIndex++)
+		{
+			const u16 color = nextRowBase[colorIndex];
+			if (color == 0)
+			{
+				properties |= NATIVE_PALETTE_HAS_TRANSPARENT;
+			}
+			else if ((color & 0x8000) != 0)
+			{
+				properties |= NATIVE_PALETTE_HAS_STP;
+			}
+			else
+			{
+				properties |= NATIVE_PALETTE_HAS_OPAQUE;
+			}
+			if (properties == (NATIVE_PALETTE_HAS_TRANSPARENT | NATIVE_PALETTE_HAS_OPAQUE | NATIVE_PALETTE_HAS_STP))
+			{
+				break;
+			}
+		}
+	}
 
 	s_paletteCacheProperties[formatIndex][clut] = (u8)properties;
-	s_paletteCacheGeneration[formatIndex][clut] = generation;
+	s_paletteCacheGeneration[formatIndex][clut] = gen0;
+	if (formatIndex == 1)
+	{
+		s_paletteCacheGenerationHi[clut] = gen1;
+	}
 	return properties;
 }
 
@@ -3240,16 +3954,17 @@ internal void NativeRenderer_MarkVRAMDirty(int x, int y, int w, int h)
 	NativeRenderer_InvalidateP4CacheRect(&rect);
 	NativeRenderer_InvalidatePaletteCacheRows(&rect);
 #endif
-	const int tileX0 = rect.x / NATIVE_VRAM_TILE_SIZE;
-	const int tileY0 = rect.y / NATIVE_VRAM_TILE_SIZE;
-	const int tileX1 = (rect.x + rect.w - 1) / NATIVE_VRAM_TILE_SIZE;
-	const int tileY1 = (rect.y + rect.h - 1) / NATIVE_VRAM_TILE_SIZE;
-	for (int tileY = tileY0; tileY <= tileY1; tileY++)
+	/* Clear gpuNewerRows at 16x1 granularity (matching PS1 CLUT alignment) for
+	 * every 16-pixel span completely overwritten by rect. */
+	const int tileX0 = (rect.x + NATIVE_VRAM_TILE_W - 1) / NATIVE_VRAM_TILE_W;
+	const int tileX1 = (rect.x + rect.w) / NATIVE_VRAM_TILE_W - 1;
+	if (tileX0 <= tileX1)
 	{
-		for (int tileX = tileX0; tileX <= tileX1; tileX++)
+		const u64 clearMask = ~NativeRenderer_TileRowMask(tileX0, tileX1);
+		const int rowEnd = rect.y + rect.h;
+		for (int row = rect.y; row < rowEnd; row++)
 		{
-			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
-			s_vram.gpuNewerTiles[tileIndex >> 5] &= ~(1u << (tileIndex & 31));
+			s_vram.gpuNewerRows[row] &= clearMask;
 		}
 	}
 	NativeRenderer_AppendCpuDirtyRect(&rect);
@@ -3268,18 +3983,13 @@ internal void NativeRenderer_MarkGpuVRAMNewer(int x, int y, int w, int h)
 	NativeRenderer_InvalidateP4CacheRect(&rect);
 	NativeRenderer_InvalidatePaletteCacheRows(&rect);
 #endif
-	const int tileX0 = rect.x / NATIVE_VRAM_TILE_SIZE;
-	const int tileY0 = rect.y / NATIVE_VRAM_TILE_SIZE;
-	const int tileX1 = (rect.x + rect.w - 1) / NATIVE_VRAM_TILE_SIZE;
-	const int tileY1 = (rect.y + rect.h - 1) / NATIVE_VRAM_TILE_SIZE;
-
-	for (int tileY = tileY0; tileY <= tileY1; tileY++)
+	const int tileX0 = rect.x / NATIVE_VRAM_TILE_W;
+	const int tileX1 = (rect.x + rect.w - 1) / NATIVE_VRAM_TILE_W;
+	const u64 setMask = NativeRenderer_TileRowMask(tileX0, tileX1);
+	const int rowEnd = rect.y + rect.h;
+	for (int row = rect.y; row < rowEnd; row++)
 	{
-		for (int tileX = tileX0; tileX <= tileX1; tileX++)
-		{
-			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
-			s_vram.gpuNewerTiles[tileIndex >> 5] |= 1u << (tileIndex & 31);
-		}
+		s_vram.gpuNewerRows[row] |= setMask;
 	}
 }
 
@@ -3444,22 +4154,19 @@ internal void NativeRenderer_SyncGpuVRAMToCPU(int x, int y, int w, int h)
 		return;
 	}
 
-	const int tileX0 = readRect.x / NATIVE_VRAM_TILE_SIZE;
-	const int tileY0 = readRect.y / NATIVE_VRAM_TILE_SIZE;
-	const int tileX1 = (readRect.x + readRect.w - 1) / NATIVE_VRAM_TILE_SIZE;
-	const int tileY1 = (readRect.y + readRect.h - 1) / NATIVE_VRAM_TILE_SIZE;
+	const int tileX0 = readRect.x / NATIVE_VRAM_TILE_W;
+	const int tileX1 = (readRect.x + readRect.w - 1) / NATIVE_VRAM_TILE_W;
+	const u64 rowMask = NativeRenderer_TileRowMask(tileX0, tileX1);
+	const int rowStart = readRect.y;
+	const int rowEnd = readRect.y + readRect.h;
 	b32 needsReadback = false;
 
-	for (int tileY = tileY0; tileY <= tileY1 && !needsReadback; tileY++)
+	for (int row = rowStart; row < rowEnd; row++)
 	{
-		for (int tileX = tileX0; tileX <= tileX1; tileX++)
+		if ((s_vram.gpuNewerRows[row] & rowMask) != 0)
 		{
-			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
-			if ((s_vram.gpuNewerTiles[tileIndex >> 5] & (1u << (tileIndex & 31))) != 0)
-			{
-				needsReadback = true;
-				break;
-			}
+			needsReadback = true;
+			break;
 		}
 	}
 
@@ -3468,10 +4175,8 @@ internal void NativeRenderer_SyncGpuVRAMToCPU(int x, int y, int w, int h)
 		return;
 	}
 
-	readRect.x = (s16)(tileX0 * NATIVE_VRAM_TILE_SIZE);
-	readRect.y = (s16)(tileY0 * NATIVE_VRAM_TILE_SIZE);
-	readRect.w = (s16)((tileX1 - tileX0 + 1) * NATIVE_VRAM_TILE_SIZE);
-	readRect.h = (s16)((tileY1 - tileY0 + 1) * NATIVE_VRAM_TILE_SIZE);
+	readRect.x = (s16)(tileX0 * NATIVE_VRAM_TILE_W);
+	readRect.w = (s16)((tileX1 - tileX0 + 1) * NATIVE_VRAM_TILE_W);
 
 	// CPU writes must reach the persistent texture before a GPU-authored region is read back, preserving PS1 VRAM command order in the split host mirror.
 	NativeRenderer_UpdateVRAM();
@@ -3509,13 +4214,10 @@ internal void NativeRenderer_SyncGpuVRAMToCPU(int x, int y, int w, int h)
 	}
 #endif
 
-	for (int tileY = tileY0; tileY <= tileY1; tileY++)
+	const u64 clearMask = ~rowMask;
+	for (int row = rowStart; row < rowEnd; row++)
 	{
-		for (int tileX = tileX0; tileX <= tileX1; tileX++)
-		{
-			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
-			s_vram.gpuNewerTiles[tileIndex >> 5] &= ~(1u << (tileIndex & 31));
-		}
+		s_vram.gpuNewerRows[row] &= clearMask;
 	}
 
 #ifndef __vita__
@@ -3678,7 +4380,18 @@ internal void NativeRenderer_SetOffscreenStateTarget(const RECT16 *offscreenRect
 		s_activeOffscreenTarget = target;
 #ifdef __vita__
 		if (widePage)
-			NativeRenderer_EnsureRenderTarget(target, NATIVE_WIDE_PAGE_WIDTH, NATIVE_WIDE_PAGE_HEIGHT);
+		{
+			int wideW = NATIVE_WIDE_PAGE_WIDTH;
+			int wideH = NATIVE_WIDE_PAGE_HEIGHT;
+			if (s_resolutionScalePercent > 0 && s_resolutionScalePercent < 100)
+			{
+				wideW = ((wideW * s_resolutionScalePercent + 50) / 100 + 15) & ~15;
+				wideH = ((wideH * s_resolutionScalePercent + 50) / 100 + 1) & ~1;
+				if (wideW < 64) wideW = 64;
+				if (wideH < 64) wideH = 64;
+			}
+			NativeRenderer_EnsureRenderTarget(target, wideW, wideH);
+		}
 		else
 #endif
 		NativeRenderer_EnsureRenderTarget(target, offscreenRect->w, offscreenRect->h);
@@ -3699,7 +4412,7 @@ internal void NativeRenderer_SetOffscreenStateTarget(const RECT16 *offscreenRect
 			glViewport(0, 0, target->width, target->height);
 			NativeRenderer_SetDepthState(0, 1);
 			glDisable(GL_SCISSOR_TEST);
-			glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+			glClear(GL_DEPTH_BUFFER_BIT | (s_stencilEverUsed ? GL_STENCIL_BUFFER_BIT : 0));
 			if (scissorEnabled)
 				glEnable(GL_SCISSOR_TEST);
 			NativeRenderer_SetDepthState(previousDepthMode, previousDepthWrite);
@@ -3916,14 +4629,7 @@ internal void NativeRenderer_GpuPackTextureToVRAM(TextureID sourceTexture, int x
 	s_previousBlendMode = BM_NONE;
 	s_previousMixedSTPBlend = 0;
 	s_previousScissorState = 0;
-	if (previousMixedSTPBlend)
-	{
-		NativeRenderer_SetMixedSTPBlendMode(previousBlendMode);
-	}
-	else
-	{
-		NativeRenderer_SetBlendMode(previousBlendMode);
-	}
+	NativeRenderer_RestoreBlendState(previousBlendMode, previousMixedSTPBlend);
 	NativeRenderer_SetDepthState(previousDepthMode, previousDepthWrite);
 	NativeRenderer_SetScissorState(previousScissorState);
 	NativeRenderer_MarkGpuVRAMNewer(x, y, w, h);
@@ -4009,7 +4715,7 @@ int NativeRenderer_RestoreVRAMState(const void *src, int srcSize)
 	SDL_memcpy(s_vram.cpuPixels, src, sizeof(s_vram.cpuPixels));
 	// NOTE(aalhendi): Restored VRAM is authoritative PSX state. Host GL caches are rebuildable, so mark all of VRAM dirty and drop stale bindings.
 	s_vram.cpuDirtyRectCount = 0;
-	SDL_memset(s_vram.gpuNewerTiles, 0, sizeof(s_vram.gpuNewerTiles));
+	SDL_memset(s_vram.gpuNewerRows, 0, sizeof(s_vram.gpuNewerRows));
 	NativeRenderer_MarkVRAMDirty(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
 	s_mainRenderTarget.width = 0;
 	s_mainRenderTarget.height = 0;
@@ -4081,21 +4787,43 @@ internal void NativeRenderer_UploadVRAMRects(s32 rectCount)
 	for (s32 i = 0; i < rectCount; ++i)
 	{
 		const RECT16 r = s_vram.cpuDirtyRects[i];
-		u8 *dst = s_vitaVramTransferPixels;
-		for (int y = 0; y < r.h; ++y)
+		const u16 firstWord = s_vram.cpuPixels[(size_t)r.y * VRAM_WIDTH + r.x];
+		int isSolid = (r.w * r.h >= 16);
+		if (isSolid)
 		{
-			const u16 *src = s_vram.cpuPixels + (size_t)(r.y + y) * VRAM_WIDTH + r.x;
-			for (int x = 0; x < r.w; ++x)
+			for (int y = 0; y < r.h && isSolid; ++y)
 			{
-				const u16 pixel = src[x];
-				*dst++ = (u8)pixel;
-				*dst++ = (u8)(pixel >> 8);
-				*dst++ = 0;
-				*dst++ = 255;
+				const u16 *src = s_vram.cpuPixels + (size_t)(r.y + y) * VRAM_WIDTH + r.x;
+				for (int x = 0; x < r.w; ++x)
+				{
+					if (src[x] != firstWord)
+					{
+						isSolid = 0;
+						break;
+					}
+				}
 			}
 		}
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r.w, r.h, 0, GL_RGBA,
-		             GL_UNSIGNED_BYTE, s_vitaVramTransferPixels);
+		if (isSolid)
+		{
+			const u32 solidPixel = 0xFF000000u | (u32)firstWord;
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
+			             GL_UNSIGNED_BYTE, &solidPixel);
+		}
+		else
+		{
+			u32 *dst32 = (u32 *)s_vitaVramTransferPixels;
+			for (int y = 0; y < r.h; ++y)
+			{
+				const u16 *src = s_vram.cpuPixels + (size_t)(r.y + y) * VRAM_WIDTH + r.x;
+				for (int x = 0; x < r.w; ++x)
+				{
+					*dst32++ = 0xFF000000u | (u32)src[x];
+				}
+			}
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r.w, r.h, 0, GL_RGBA,
+			             GL_UNSIGNED_BYTE, s_vitaVramTransferPixels);
+		}
 		glUniform4f(s_vramUploadRectLoc, r.x * (2.0f / VRAM_WIDTH) - 1.0f,
 		            r.y * (2.0f / VRAM_HEIGHT) - 1.0f,
 		            r.w * (2.0f / VRAM_WIDTH), r.h * (2.0f / VRAM_HEIGHT));
@@ -4184,8 +4912,18 @@ internal void NativeRenderer_PresentWidePages(int displayX, int displayY, int di
 		glViewport(left, bottom, right - left, top - bottom);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, page->target.texture);
+		if (s_resolutionScalePercent < 100)
+		{
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		}
 		glBindVertexArray(s_vramQuadVAO);
 		NativeRenderer_DrawTriangles(0, 2);
+		if (s_resolutionScalePercent < 100)
+		{
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		}
 	}
 	if (drawing)
 		NativeRenderer_SetViewPort(viewport->x, viewport->y, viewport->w, viewport->h);
@@ -4279,14 +5017,30 @@ void NativeRenderer_PresentMainRenderTarget(void)
 		return;
 	}
 
-	NativeRenderer_SetViewPort(s_presentViewport.x, s_presentViewport.y, s_presentViewport.w, s_presentViewport.h);
 #ifdef __vita__
-	s_postfxViewport = s_presentViewport;
+	const SDL_Rect viewport = s_presentAspectMode == 2 && !NativeGpu_FrameHadWidescreenProjection() ?
+	                          NativeRenderer_GetFourThreeViewport() : s_presentViewport;
+	s_postfxViewport = viewport;
 	glBindFramebuffer(GL_FRAMEBUFFER, NativeRenderer_PresentationFramebuffer());
+	if (s_presentAspectMode == 2)
+	{
+		const GLboolean previousScissor = glIsEnabled(GL_SCISSOR_TEST);
+		glDisable(GL_SCISSOR_TEST);
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		if (previousScissor)
+			glEnable(GL_SCISSOR_TEST);
+	}
+	else
+	{
+		NativeRenderer_ClearPresentationBars();
+	}
+	NativeRenderer_SetViewPort(viewport.x, viewport.y, viewport.w, viewport.h);
 #else
+	NativeRenderer_SetViewPort(s_presentViewport.x, s_presentViewport.y, s_presentViewport.w, s_presentViewport.h);
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
-#endif
 	NativeRenderer_ClearPresentationBars();
+#endif
 
 	NativeRenderer_SetScissorState(0);
 	NativeRenderer_SetBlendMode(BM_NONE);
@@ -4308,14 +5062,26 @@ void NativeRenderer_PresentMainRenderTarget(void)
 #endif
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, s_mainRenderTarget.texture);
-#ifndef __vita__
+#ifdef __vita__
+	if (s_resolutionScalePercent < 100)
+	{
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	}
+#else
 	// FXAA uses subpixel samples from the final native-resolution render target.
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 #endif
 	glBindVertexArray(s_vramQuadVAO);
 	NativeRenderer_DrawTriangles(0, 2);
-#ifndef __vita__
+#ifdef __vita__
+	if (s_resolutionScalePercent < 100)
+	{
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	}
+#else
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 #endif
@@ -4934,13 +5700,30 @@ void NativeRenderer_SetStencilMode(int drawPrim)
 
 	if (drawPrim)
 	{
+#ifdef __vita__
+		s_stencilEverUsed = 1;
+		glEnable(GL_STENCIL_TEST);
+#endif
 		glStencilFunc(GL_ALWAYS, 1, 0x10);
 		glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
 	}
 	else
 	{
+#ifdef __vita__
+		if (s_stencilEverUsed)
+		{
+			glEnable(GL_STENCIL_TEST);
+			glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
+			glStencilOp(GL_REPLACE, GL_KEEP, GL_KEEP);
+		}
+		else
+		{
+			glDisable(GL_STENCIL_TEST);
+		}
+#else
 		glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
 		glStencilOp(GL_REPLACE, GL_KEEP, GL_KEEP);
+#endif
 	}
 }
 
@@ -5011,7 +5794,7 @@ void NativeRenderer_SetBlendMode(BlendMode blendMode)
 void NativeRenderer_SetMixedSTPBlendMode(BlendMode blendMode)
 {
 #ifdef __vita__
-	if (s_previousBlendMode == blendMode && s_previousMixedSTPBlend)
+	if (s_previousBlendMode == blendMode && s_previousMixedSTPBlend == 1)
 	{
 		return;
 	}
@@ -5149,26 +5932,256 @@ void VitaCtrNativeRenderer_SetAspectMode(int mode)
 	NativeRenderer_UpdatePresentationViewport();
 }
 
+void VitaCtrNativeRenderer_SetResolutionScale(int percent)
+{
+#ifdef __vita__
+	if (percent != 50 && percent != 67 && percent != 75 && percent != 100)
+		percent = 100;
+	if (s_resolutionScalePercent == percent)
+		return;
+	s_resolutionScalePercent = percent;
+	for (int i = 0; i < NATIVE_WIDE_PAGE_COUNT; i++)
+		s_widePages[i].valid = 0;
+#else
+	(void)percent;
+#endif
+}
+
 void VitaCtrNativeRenderer_CopyGuestVRAM(const u16 *src, int x, int y, int w, int h)
 {
     if (src == NULL || w <= 0 || h <= 0)
         return;
 
-    for (int row = 0; row < h; row++)
+    for (int row = 0; row < h; )
     {
         const int yy = (y + row) & (VRAM_HEIGHT - 1);
+        const int rows = SDL_min(h - row, VRAM_HEIGHT - yy);
         int xx = x & (VRAM_WIDTH - 1);
         int remaining = w;
         while (remaining > 0)
         {
             const int chunk = SDL_min(remaining, VRAM_WIDTH - xx);
-            SDL_memcpy(s_vram.cpuPixels + yy * VRAM_WIDTH + xx,
-                       src + yy * VRAM_WIDTH + xx,
-                       (size_t)chunk * sizeof(u16));
-            NativeRenderer_MarkVRAMDirty(xx, yy, chunk, 1);
+            for (int copyRow = 0; copyRow < rows; copyRow++)
+            {
+                SDL_memcpy(s_vram.cpuPixels + (size_t)(yy + copyRow) * VRAM_WIDTH + xx,
+                           src + (size_t)(yy + copyRow) * VRAM_WIDTH + xx,
+                           (size_t)chunk * sizeof(u16));
+            }
+            NativeRenderer_MarkVRAMDirty(xx, yy, chunk, rows);
             remaining -= chunk;
             xx = 0;
         }
+        row += rows;
+    }
+}
+
+#ifdef __vita__
+internal int NativeRenderer_EnsureVramCopyTarget(void)
+{
+    if (s_vramCopyFramebuffer != 0 && s_vramCopyTexture != 0 &&
+        s_vramCopyWidth == VRAM_WIDTH && s_vramCopyHeight == VRAM_HEIGHT)
+        return 1;
+
+    /* Allocate once at full power-of-two VRAM size (1024x512) matching
+     * s_glVramFramebuffer. Never resize in-place or use odd/unaligned sizes,
+     * which can overflow sceGxm 4x MSAA linear color surfaces in CDRAM. */
+    if (s_vramCopyTexture == 0)
+    {
+        glGenTextures(1, &s_vramCopyTexture);
+        if (s_vramCopyTexture == 0)
+            return 0;
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s_vramCopyTexture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, VRAM_WIDTH, VRAM_HEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+    if (s_vramCopyFramebuffer == 0)
+    {
+        glGenFramebuffers(1, &s_vramCopyFramebuffer);
+        if (s_vramCopyFramebuffer == 0)
+            return 0;
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_vramCopyFramebuffer);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_vramCopyTexture, 0);
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return 0;
+
+    s_vramCopyWidth = VRAM_WIDTH;
+    s_vramCopyHeight = VRAM_HEIGHT;
+    s_lastBoundTexture = (TextureID)-1;
+    return 1;
+}
+
+internal int NativeRenderer_GpuMoveVRAM(int sx, int sy, int dx, int dy, int w, int h, int setMsb)
+{
+    if (s_vramBlitShader == 0 ||
+        sx < 0 || sy < 0 || dx < 0 || dy < 0 ||
+        sx + w > VRAM_WIDTH || sy + h > VRAM_HEIGHT ||
+        dx + w > VRAM_WIDTH || dy + h > VRAM_HEIGHT)
+        return 0;
+
+    NativeRenderer_UpdateVRAM();
+
+    GLint previousFramebuffer;
+    GLint previousViewport[4];
+    GLint previousProgram;
+    GLint previousTexture;
+    GLboolean previousDepthWrite;
+    const GLboolean previousBlend = glIsEnabled(GL_BLEND);
+    const GLboolean previousDepth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean previousScissor = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean previousStencil = glIsEnabled(GL_STENCIL_TEST);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousFramebuffer);
+    glGetIntegerv(GL_VIEWPORT, previousViewport);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &previousProgram);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &previousDepthWrite);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+
+    if (!NativeRenderer_EnsureVramCopyTarget())
+    {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousFramebuffer);
+        glBindTexture(GL_TEXTURE_2D, previousTexture);
+        return 0;
+    }
+
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glUseProgram(s_vramBlitShader);
+    glBindVertexArray(s_vramQuadVAO);
+
+    // Pass 1: copy source rect from s_vram.texture into [0..w, 0..h] of 1024x512 scratch FBO.
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_vramCopyFramebuffer);
+    glViewport(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    glBindTexture(GL_TEXTURE_2D, s_vram.texture);
+    glUniform4f(s_vramBlitTargetRectLoc, -1.0f, -1.0f,
+                w * (2.0f / VRAM_WIDTH), h * (2.0f / VRAM_HEIGHT));
+    glUniform4f(s_vramBlitSourceRectLoc,
+                (float)sx / (float)VRAM_WIDTH, (float)sy / (float)VRAM_HEIGHT,
+                (float)w / (float)VRAM_WIDTH, (float)h / (float)VRAM_HEIGHT);
+    glUniform1f(s_vramBlitSetMsbLoc, setMsb ? 1.0f : 0.0f);
+    NativeRenderer_DrawTriangles(0, 2);
+
+    // Pass 2: blit [0..w, 0..h] from scratch FBO into destination rect on s_glVramFramebuffer.
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_glVramFramebuffer);
+    glViewport(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    glBindTexture(GL_TEXTURE_2D, s_vramCopyTexture);
+    glUniform4f(s_vramBlitTargetRectLoc,
+                dx * (2.0f / VRAM_WIDTH) - 1.0f, dy * (2.0f / VRAM_HEIGHT) - 1.0f,
+                w * (2.0f / VRAM_WIDTH), h * (2.0f / VRAM_HEIGHT));
+    glUniform4f(s_vramBlitSourceRectLoc, 0.0f, 0.0f,
+                (float)w / (float)VRAM_WIDTH, (float)h / (float)VRAM_HEIGHT);
+    glUniform1f(s_vramBlitSetMsbLoc, 0.0f);
+    NativeRenderer_DrawTriangles(0, 2);
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousFramebuffer);
+    glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
+    glUseProgram(previousProgram);
+    glBindTexture(GL_TEXTURE_2D, previousTexture);
+    glBindVertexArray(s_boundVertexBuffer >= 0 ? s_glVertexArray[s_boundVertexBuffer] : 0);
+    glDepthMask(previousDepthWrite);
+    if (previousBlend) glEnable(GL_BLEND);
+    if (previousDepth) glEnable(GL_DEPTH_TEST);
+    if (previousScissor)
+        glEnable(GL_SCISSOR_TEST);
+    else
+        glDisable(GL_SCISSOR_TEST);
+    if (previousStencil) glEnable(GL_STENCIL_TEST);
+    s_previousScissorState = previousScissor ? 1 : 0;
+    s_lastBoundTexture = (TextureID)-1;
+    NativeRenderer_InvalidateScissorRectCache();
+    NativeRenderer_MarkGpuVRAMNewer(dx, dy, w, h);
+    NativeRenderer_InvalidateWidePages(dx, dy, w, h, 0);
+    return 1;
+}
+#endif
+
+void VitaCtrNativeRenderer_MoveVRAM(int sx, int sy, int dx, int dy, int w, int h, int setMsb)
+{
+    if (w <= 0 || h <= 0)
+        return;
+
+    sx &= (VRAM_WIDTH - 1);
+    sy &= (VRAM_HEIGHT - 1);
+    dx &= (VRAM_WIDTH - 1);
+    dy &= (VRAM_HEIGHT - 1);
+
+    const int noWrap = (sx + w <= VRAM_WIDTH) && (sy + h <= VRAM_HEIGHT) &&
+                       (dx + w <= VRAM_WIDTH) && (dy + h <= VRAM_HEIGHT);
+#ifdef __vita__
+    if (noWrap && NativeRenderer_HasGpuNewerVRAMTiles(sx, sy, w, h))
+    {
+        if (NativeRenderer_GpuMoveVRAM(sx, sy, dx, dy, w, h, setMsb))
+            return;
+    }
+#endif
+
+    // Resolve GPU-authored source tiles only when needed (never read back dst).
+    for (int row = 0; row < h; )
+    {
+        const int yy = (sy + row) & (VRAM_HEIGHT - 1);
+        const int rows = SDL_min(h - row, VRAM_HEIGHT - yy);
+        int xx = sx;
+        int remaining = w;
+        while (remaining > 0)
+        {
+            const int chunk = SDL_min(remaining, VRAM_WIDTH - xx);
+            NativeRenderer_ResolveVRAMRead(xx, yy, chunk, rows);
+            remaining -= chunk;
+            xx = 0;
+        }
+        row += rows;
+    }
+
+    const u16 msb = setMsb ? 0x8000u : 0u;
+    if (noWrap && !msb && (sy != dy || dx + w <= sx || sx + w <= dx))
+    {
+        const int reverseY = (dy > sy && dy < sy + h);
+        for (int i = 0; i < h; i++)
+        {
+            const int row = reverseY ? (h - 1 - i) : i;
+            SDL_memcpy(s_vram.cpuPixels + (size_t)(dy + row) * VRAM_WIDTH + dx,
+                       s_vram.cpuPixels + (size_t)(sy + row) * VRAM_WIDTH + sx,
+                       (size_t)w * sizeof(u16));
+        }
+        NativeRenderer_MarkVRAMDirty(dx, dy, w, h);
+        return;
+    }
+
+    u16 lineBuf[VRAM_WIDTH];
+    const int reverseY = noWrap && (dy > sy && dy < sy + h);
+    for (int i = 0; i < h; i++)
+    {
+        const int row = reverseY ? (h - 1 - i) : i;
+        const u16 *srcRow = s_vram.cpuPixels + (size_t)((sy + row) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+        u16 *dstRow = s_vram.cpuPixels + (size_t)((dy + row) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+        for (int x = 0; x < w; x++)
+            lineBuf[x] = srcRow[(sx + x) & (VRAM_WIDTH - 1)] | msb;
+        for (int x = 0; x < w; x++)
+            dstRow[(dx + x) & (VRAM_WIDTH - 1)] = lineBuf[x];
+    }
+
+    for (int row = 0; row < h; )
+    {
+        const int yy = (dy + row) & (VRAM_HEIGHT - 1);
+        const int rows = SDL_min(h - row, VRAM_HEIGHT - yy);
+        int xx = dx;
+        int remaining = w;
+        while (remaining > 0)
+        {
+            const int chunk = SDL_min(remaining, VRAM_WIDTH - xx);
+            NativeRenderer_MarkVRAMDirty(xx, yy, chunk, rows);
+            remaining -= chunk;
+            xx = 0;
+        }
+        row += rows;
     }
 }
 

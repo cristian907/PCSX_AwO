@@ -38,6 +38,9 @@ psx_gpu_offsets_update
 /tests/testcd.bin
 /build-vita/
 /covers.psarc
+/pcsx-awo.elf
+/pcsx-awo.velf
+/pcsx-awo.vpk
 /pcsx-rearmed-vita.elf
 /pcsx-rearmed-vita.velf
 /pcsx-rearmed-vita.vpk

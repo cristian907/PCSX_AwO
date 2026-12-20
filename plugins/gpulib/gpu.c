@@ -668,8 +668,9 @@ int do_vram_copy(uint16_t *vram, const uint32_t *ex_regs, const uint32_t *params
   uint32_t x, y;
 
 #ifdef GPU_VITA_CTR
-  renderer_sync_vram_to_cpu(sx, sy, w, h);
-  renderer_sync_vram_to_cpu(dx, dy, w, h);
+  if (renderer_move_vram(sx, sy, dx, dy, w, h, msb != 0))
+    return 4;
+  renderer_flush_queues();
 #else
   renderer_flush_queues();
 #endif
