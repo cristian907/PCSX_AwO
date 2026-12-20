@@ -29,7 +29,8 @@ void Platform_PollHostEvents(void);
 void VitaCtrNativeRenderer_TrackFullOffscreenDraw(const GrVertex *vertices, int count, const DRAWENV *drawEnv);
 int VitaCtrNativeRenderer_HasMainCpuVRAMDirty(void);
 void VitaCtrNativeRenderer_SetFastBeginClear(u8 r, u8 g, u8 b);
-const u64 *NativeRenderer_GetCachedTextureBlockMask(TexFormat format, int page, int clut, int superTurboTint, int stpOnly);
+TextureID NativeRenderer_GetCachedP4TextureEx(int page, int clut, int superTurboTint,
+                                              int minU, int minV, int maxU, int maxV);
 #endif
 extern int g_cfg_bilinearFiltering;
 extern int g_dbg_emulatorPaused;
@@ -204,6 +205,7 @@ global_variable int s_gpuActiveRgb24SourceByteOffset;
 global_variable u32 s_gpuActiveVBlankCount;
 
 internal void NativeGpu_DrawPreparedFrame(GrVertex *vertices, GPUDrawSplit *splits, int vertexCount, int splitCount);
+
 int NativeGpu_FrameUsesVRAMScanout(void);
 int NativeGpu_FrameHadWidescreenProjection(void);
 extern void NativeRenderer_SetOffscreenPageClip(const RECT16 *drawRect, const RECT16 *pageRect);
@@ -980,9 +982,14 @@ internal void NativeGpu_SetVertexOrderDepth(GrVertex *vertex, int count)
 #endif
 }
 
+global_variable TextureID s_cachedVramTexture = 0;
+global_variable TextureID s_cachedWhiteTexture = 0;
+
 void ClearSplits(void)
 {
 	s_gpu.currentSplitDebugText = NULL;
+	s_cachedVramTexture = NativeRenderer_GetVRAMTexture();
+	s_cachedWhiteTexture = NativeRenderer_GetWhiteTexture();
 #ifdef __vita__
 	if (s_gpu.vertexBuffer == NULL || s_gpu.splits == NULL)
 	{
@@ -1908,7 +1915,8 @@ internal void AddSplit(bool semiTrans, bool textured, bool framebufferFeedback, 
 
 	BlendMode blendMode = semiTrans ? GET_TPAGE_BLEND(tpage) : BM_NONE;
 	TexFormat texFormat = GetTPageFormat(tpage);
-	TextureID textureId = textured ? NativeRenderer_GetVRAMTexture() : NativeRenderer_GetWhiteTexture();
+	TextureID textureId = textured ? (s_cachedVramTexture ? s_cachedVramTexture : NativeRenderer_GetVRAMTexture())
+	                               : (s_cachedWhiteTexture ? s_cachedWhiteTexture : NativeRenderer_GetWhiteTexture());
 	bool psxTexturedSemiTrans = semiTrans && textured && (s_gpu.overrideTexture == 0 || s_gpu.overrideTexturePsxStp);
 	// NOTE(aalhendi): PS1 framebuffer bit 15 follows sampled texture STP for textured draws unless E6 forces it. Recursive screen-copy effects depend on this bit surviving after the blended textured pass.
 	bool psxTextureOutputSTP = textured && s_gpu.overrideTexture == 0;
@@ -1929,14 +1937,15 @@ internal void AddSplit(bool semiTrans, bool textured, bool framebufferFeedback, 
 #endif
 
 	// FIXME: compare drawing environment too?
-	if (!psxTexturedSemiTrans && curSplit->blendMode == blendMode && curSplit->texFormat == texFormat && curSplit->textureId == textureId &&
+	if (!psxTexturedSemiTrans &&
+#ifdef __vita__
+	    curSplit->p4Page == p4Page && curSplit->p4Clut == p4Clut && curSplit->p4CacheEligible == p4CacheEligible &&
+	    (!p4CacheEligible || curSplit->p4SuperTurboTint == p4SuperTurboTint) &&
+#endif
+	    curSplit->blendMode == blendMode && curSplit->texFormat == texFormat && curSplit->textureId == textureId &&
 	    curSplit->drawPrimMode == s_gpu.drawPrimMode && curSplit->psxTexturedSemiTrans == psxTexturedSemiTrans &&
 	    curSplit->psxTextureOutputSTP == psxTextureOutputSTP && curSplit->psxDrawMaskSet == s_gpu.psxDrawMaskSet &&
 	    curSplit->superTurboTint == superTurboTint &&
-#ifdef __vita__
-	    curSplit->p4CacheEligible == p4CacheEligible &&
-	    (!p4CacheEligible || (curSplit->p4Page == p4Page && curSplit->p4Clut == p4Clut && curSplit->p4SuperTurboTint == p4SuperTurboTint)) &&
-#endif
 	    curSplit->drawenv.clip.x == activeDrawEnv.clip.x && curSplit->drawenv.clip.y == activeDrawEnv.clip.y &&
 	    curSplit->drawenv.clip.w == activeDrawEnv.clip.w && curSplit->drawenv.clip.h == activeDrawEnv.clip.h && curSplit->drawenv.dfe == activeDrawEnv.dfe &&
 	    curSplit->debugText == s_gpu.currentSplitDebugText)
@@ -1991,9 +2000,24 @@ internal void NativeGpu_SetSplitShaderState(const GPUDrawSplit *split, int semiT
 #ifdef __vita__
 	if (split->p4CacheEligible)
 	{
-		const TextureID cachedTexture = split->texFormat == TF_8_BIT
-		                                    ? NativeRenderer_GetCachedP8Texture(split->p4Page, split->p4Clut, split->p4SuperTurboTint)
-		                                    : NativeRenderer_GetCachedP4Texture(split->p4Page, split->p4Clut, split->p4SuperTurboTint);
+		TextureID cachedTexture = split->texFormat == TF_8_BIT
+		                              ? NativeRenderer_GetCachedP8Texture(split->p4Page, split->p4Clut, split->p4SuperTurboTint)
+		                              : NativeRenderer_GetCachedP4Texture(split->p4Page, split->p4Clut, split->p4SuperTurboTint);
+		if (cachedTexture == 0 && split->texFormat == TF_4_BIT && split->numVerts > 0)
+		{
+			const GrVertex *v = &s_gpuDrawVertices[split->startVertex];
+			int minU = v[0].u, maxU = v[0].u;
+			int minV = v[0].v, maxV = v[0].v;
+			for (u32 i = 1; i < split->numVerts; i++)
+			{
+				if (v[i].u < minU) minU = v[i].u;
+				if (v[i].u > maxU) maxU = v[i].u;
+				if (v[i].v < minV) minV = v[i].v;
+				if (v[i].v > maxV) maxV = v[i].v;
+			}
+			cachedTexture = NativeRenderer_GetCachedP4TextureEx(split->p4Page, split->p4Clut, split->p4SuperTurboTint,
+			                                                    minU, minV, maxU, maxV);
+		}
 		if (cachedTexture != 0)
 		{
 			texture = cachedTexture;
@@ -3043,386 +3067,6 @@ internal void NativeGpu_ClassifyOpaqueTextureSplits(void)
 	}
 }
 
-global_variable GrVertex s_gpuTrimmedVertices[MAX_VERTEX_BUFFER_SIZE] __attribute__((aligned(64)));
-
-internal u8 NativeGpu_ClampColorByte(int value)
-{
-	return value < 0 ? 0u : (value > 255 ? 255u : (u8)value);
-}
-
-internal GrVertex NativeGpu_MakeTrimmedCorner(const GrVertex *q0, int dxS, int dyS, int dxT, int dyT,
-                                              int drS, int dgS, int dbS, int drT, int dgT, int dbT,
-                                              bool flatColor, float s, float t, int texU, int texV)
-{
-	GrVertex out = *q0;
-	const int pos64X = ((int)q0->x << 6) + (int)__builtin_lrintf(64.0f * (s * (float)dxS + t * (float)dxT));
-	const int pos64Y = ((int)q0->y << 6) + (int)__builtin_lrintf(64.0f * (s * (float)dyS + t * (float)dyT));
-	out.x = (s16)(pos64X >> 6);
-	out.y = (s16)(pos64Y >> 6);
-	out._p0 = (s8)(pos64X & 63);
-	out._p1 = (s8)(pos64Y & 63);
-	if (texU >= 256)
-	{
-		out.u = 255;
-		out.tcx = 1;
-	}
-	else
-	{
-		out.u = (u8)texU;
-		out.tcx = -1;
-	}
-	if (texV >= 256)
-	{
-		out.v = 255;
-		out.tcy = 1;
-	}
-	else
-	{
-		out.v = (u8)texV;
-		out.tcy = -1;
-	}
-	if (!flatColor)
-	{
-		out.r = NativeGpu_ClampColorByte((int)q0->r + (int)__builtin_lrintf(s * (float)drS + t * (float)drT));
-		out.g = NativeGpu_ClampColorByte((int)q0->g + (int)__builtin_lrintf(s * (float)dgS + t * (float)dgT));
-		out.b = NativeGpu_ClampColorByte((int)q0->b + (int)__builtin_lrintf(s * (float)dbS + t * (float)dbT));
-	}
-	return out;
-}
-
-internal void NativeGpu_EmitTrimmedSubQuad(GrVertex *dst, const GrVertex *q0, const GrVertex *q1, const GrVertex *q3,
-                                           int u0, int u1, int v0, int v1,
-                                           int subUMin, int subUMax, int subVMin, int subVMax)
-{
-	const int subU0 = (u0 < u1) ? subUMin : subUMax;
-	const int subU1 = (u0 < u1) ? subUMax : subUMin;
-	const int subV0 = (v0 < v1) ? subVMin : subVMax;
-	const int subV1 = (v0 < v1) ? subVMax : subVMin;
-	const float invDu = 1.0f / (float)(u1 - u0);
-	const float invDv = 1.0f / (float)(v1 - v0);
-	const float s0 = (float)(subU0 - u0) * invDu;
-	const float s1 = (float)(subU1 - u0) * invDu;
-	const float t0 = (float)(subV0 - v0) * invDv;
-	const float t1 = (float)(subV1 - v0) * invDv;
-	const int dxS = (int)q1->x - (int)q0->x;
-	const int dyS = (int)q1->y - (int)q0->y;
-	const int dxT = (int)q3->x - (int)q0->x;
-	const int dyT = (int)q3->y - (int)q0->y;
-	const int drS = (int)q1->r - (int)q0->r;
-	const int dgS = (int)q1->g - (int)q0->g;
-	const int dbS = (int)q1->b - (int)q0->b;
-	const int drT = (int)q3->r - (int)q0->r;
-	const int dgT = (int)q3->g - (int)q0->g;
-	const int dbT = (int)q3->b - (int)q0->b;
-	const bool flatColor = (drS | dgS | dbS | drT | dgT | dbT) == 0;
-
-	const GrVertex c00 = NativeGpu_MakeTrimmedCorner(q0, dxS, dyS, dxT, dyT, drS, dgS, dbS, drT, dgT, dbT,
-	                                                 flatColor, s0, t0, subU0, subV0);
-	const GrVertex c10 = NativeGpu_MakeTrimmedCorner(q0, dxS, dyS, dxT, dyT, drS, dgS, dbS, drT, dgT, dbT,
-	                                                 flatColor, s1, t0, subU1, subV0);
-	const GrVertex c11 = NativeGpu_MakeTrimmedCorner(q0, dxS, dyS, dxT, dyT, drS, dgS, dbS, drT, dgT, dbT,
-	                                                 flatColor, s1, t1, subU1, subV1);
-	const GrVertex c01 = NativeGpu_MakeTrimmedCorner(q0, dxS, dyS, dxT, dyT, drS, dgS, dbS, drT, dgT, dbT,
-	                                                 flatColor, s0, t1, subU0, subV1);
-	dst[0] = c00;
-	dst[1] = c10;
-	dst[2] = c01;
-	dst[3] = c10;
-	dst[4] = c01;
-	dst[5] = c11;
-}
-
-internal void NativeGpu_TrimCachedQuads(void)
-{
-	if (s_gpuDrawVertexCount <= 0 || s_gpuDrawVertexCount > 0xffff)
-	{
-		return;
-	}
-
-	bool anyEligible = false;
-	for (int splitIndex = 1; splitIndex <= s_gpuDrawSplitCount; splitIndex++)
-	{
-		const GPUDrawSplit *split = &s_gpuDrawSplits[splitIndex];
-		if (!split->drawPrimMode && split->numVerts >= 6 && (split->numVerts % 6) == 0 &&
-		    split->p4CacheEligible && !split->psxTextureFullyOpaque)
-		{
-			anyEligible = true;
-			break;
-		}
-	}
-	if (!anyEligible)
-	{
-		return;
-	}
-
-	int extraBudget = 0xfff0 - s_gpuDrawVertexCount;
-	if (extraBudget < 0)
-	{
-		extraBudget = 0;
-	}
-	int outVertexIndex = 0;
-	for (int splitIndex = 1; splitIndex <= s_gpuDrawSplitCount; splitIndex++)
-	{
-		GPUDrawSplit *split = &s_gpuDrawSplits[splitIndex];
-		const int origStart = split->startVertex;
-		const int origCount = split->numVerts;
-		if (origCount <= 0)
-		{
-			split->startVertex = (u16)outVertexIndex;
-			continue;
-		}
-
-		if (!split->drawPrimMode && split->psxTexturedSemiTrans && split->psxSemiTransPassMask == 0)
-		{
-			split->startVertex = (u16)outVertexIndex;
-			split->numVerts = 0;
-			continue;
-		}
-
-		const u64 *blockMask = NULL;
-		if (!split->drawPrimMode && origCount >= 6 && (origCount % 6) == 0 &&
-		    split->p4CacheEligible && !split->psxTextureFullyOpaque)
-		{
-			const int stpOnly = (split->psxTexturedSemiTrans &&
-			                     !NativeGpu_CanUseMixedSTPPass(split) &&
-			                     split->psxSemiTransPassMask == 2) ? 1 : 0;
-			blockMask = NativeRenderer_GetCachedTextureBlockMask(split->texFormat, split->p4Page,
-			                                                     split->p4Clut, split->p4SuperTurboTint, stpOnly);
-		}
-
-		if (blockMask == NULL)
-		{
-			memcpy(&s_gpuTrimmedVertices[outVertexIndex], &s_gpuDrawVertices[origStart],
-			       (size_t)origCount * sizeof(GrVertex));
-			split->startVertex = (u16)outVertexIndex;
-			outVertexIndex += origCount;
-			continue;
-		}
-
-		const int newStart = outVertexIndex;
-		int newCount = 0;
-		for (int offset = 0; offset < origCount; offset += 6)
-		{
-			const GrVertex *v = &s_gpuDrawVertices[origStart + offset];
-			if (memcmp(&v[3], &v[1], sizeof(GrVertex)) != 0 ||
-			    memcmp(&v[4], &v[2], sizeof(GrVertex)) != 0)
-			{
-				memcpy(&s_gpuTrimmedVertices[outVertexIndex], v, 6 * sizeof(GrVertex));
-				outVertexIndex += 6;
-				newCount += 6;
-				continue;
-			}
-
-			GrVertex q0 = v[0];
-			GrVertex q1 = v[1];
-			const GrVertex q2 = v[5];
-			GrVertex q3 = v[2];
-			if ((q0._p0 | q0._p1 | q1._p0 | q1._p1 | q2._p0 | q2._p1 | q3._p0 | q3._p1) != 0 ||
-			    (q0.tcx != -1 && q0.tcx != 1) || (q0.tcy != -1 && q0.tcy != 1) ||
-			    (q1.tcx != -1 && q1.tcx != 1) || (q1.tcy != -1 && q1.tcy != 1) ||
-			    (q2.tcx != -1 && q2.tcx != 1) || (q2.tcy != -1 && q2.tcy != 1) ||
-			    (q3.tcx != -1 && q3.tcx != 1) || (q3.tcy != -1 && q3.tcy != 1) ||
-			    ((int)q1.x - (int)q0.x) != ((int)q2.x - (int)q3.x) ||
-			    ((int)q1.y - (int)q0.y) != ((int)q2.y - (int)q3.y) ||
-			    ((int)q1.r - (int)q0.r) != ((int)q2.r - (int)q3.r) ||
-			    ((int)q1.g - (int)q0.g) != ((int)q2.g - (int)q3.g) ||
-			    ((int)q1.b - (int)q0.b) != ((int)q2.b - (int)q3.b))
-			{
-				memcpy(&s_gpuTrimmedVertices[outVertexIndex], v, 6 * sizeof(GrVertex));
-				outVertexIndex += 6;
-				newCount += 6;
-				continue;
-			}
-
-			const int rawU00 = (int)q0.u + (q0.tcx > 0 ? 1 : 0);
-			const int rawU10 = (int)q1.u + (q1.tcx > 0 ? 1 : 0);
-			const int rawU11 = (int)q2.u + (q2.tcx > 0 ? 1 : 0);
-			const int rawU01 = (int)q3.u + (q3.tcx > 0 ? 1 : 0);
-			const int rawV00 = (int)q0.v + (q0.tcy > 0 ? 1 : 0);
-			const int rawV10 = (int)q1.v + (q1.tcy > 0 ? 1 : 0);
-			const int rawV11 = (int)q2.v + (q2.tcy > 0 ? 1 : 0);
-			const int rawV01 = (int)q3.v + (q3.tcy > 0 ? 1 : 0);
-			int u0, u1, v0, v1;
-			if (rawU00 == rawU01 && rawU10 == rawU11 && rawV00 == rawV10 && rawV01 == rawV11 &&
-			    rawU00 != rawU10 && rawV00 != rawV01)
-			{
-				u0 = rawU00;
-				u1 = rawU10;
-				v0 = rawV00;
-				v1 = rawV01;
-			}
-			else if (rawV00 == rawV01 && rawV10 == rawV11 && rawU00 == rawU10 && rawU01 == rawU11 &&
-			         rawV00 != rawV10 && rawU00 != rawU01)
-			{
-				const GrVertex tmp = q1;
-				q1 = q3;
-				q3 = tmp;
-				u0 = rawU00;
-				u1 = rawU01;
-				v0 = rawV00;
-				v1 = rawV10;
-			}
-			else
-			{
-				memcpy(&s_gpuTrimmedVertices[outVertexIndex], v, 6 * sizeof(GrVertex));
-				outVertexIndex += 6;
-				newCount += 6;
-				continue;
-			}
-
-			const int uMin = u0 < u1 ? u0 : u1;
-			const int uMax = u0 < u1 ? u1 : u0;
-			const int vMin = v0 < v1 ? v0 : v1;
-			const int vMax = v0 < v1 ? v1 : v0;
-			const int uEndTexel = ((uMax & 7) == 0 && uMax > uMin) ? (uMax - 1) : uMax;
-			const int vEndTexel = ((vMax & 7) == 0 && vMax > vMin) ? (vMax - 1) : vMax;
-			const int bx0 = (uMin < 0 ? 0 : (uMin > 255 ? 255 : uMin)) >> 2;
-			const int bx1 = (uEndTexel < 0 ? 0 : (uEndTexel > 255 ? 255 : uEndTexel)) >> 2;
-			const int by0 = (vMin < 0 ? 0 : (vMin > 255 ? 255 : vMin)) >> 2;
-			const int by1 = (vEndTexel < 0 ? 0 : (vEndTexel > 255 ? 255 : vEndTexel)) >> 2;
-			const int bxCount = bx1 - bx0 + 1;
-			const u64 xMask = (bxCount >= 64 ? ~0ull : ((1ull << bxCount) - 1ull)) << bx0;
-
-			u64 unionMask = 0;
-			int firstBy = -1;
-			int lastBy = -1;
-			for (int by = by0; by <= by1; by++)
-			{
-				const u64 m = blockMask[by] & xMask;
-				if (m != 0)
-				{
-					if (firstBy < 0) firstBy = by;
-					lastBy = by;
-					unionMask |= m;
-				}
-			}
-
-			if (unionMask == 0)
-			{
-				continue;
-			}
-
-			const int screenW = abs((int)q1.x - (int)q0.x) + abs((int)q3.x - (int)q0.x);
-			const int screenH = abs((int)q1.y - (int)q0.y) + abs((int)q3.y - (int)q0.y);
-			const int duAbs = uMax - uMin;
-			const int dvAbs = vMax - vMin;
-			const bool exactSubpixelUV = ((uMin & 3) == 0) && ((vMin & 3) == 0) &&
-			                             ((duAbs & (duAbs - 1)) == 0) && ((dvAbs & (dvAbs - 1)) == 0);
-			const bool seamAxisAligned = (q1.y == q0.y) || (q1.x == q0.x);
-			if (split->blendMode != BM_NONE && seamAxisAligned && exactSubpixelUV &&
-			    screenW * screenH >= 32 * 32 && (lastBy - firstBy + 1) >= 2 &&
-			    extraBudget >= 7 * 6 && newCount + 8 * 6 <= 0xfff0)
-			{
-				struct { int x0, x1, y0, y1; } bands[8];
-				int bandCount = 0;
-				const int bandStep = ((lastBy - firstBy) >> 3) + 1;
-				for (int bY0 = firstBy; bY0 <= lastBy; bY0 += bandStep)
-				{
-					int bY1 = bY0 + bandStep - 1;
-					if (bY1 > lastBy) bY1 = lastBy;
-					u64 bandMask = 0;
-					for (int by = bY0; by <= bY1; by++)
-					{
-						bandMask |= blockMask[by] & xMask;
-					}
-					if (bandMask == 0)
-					{
-						continue;
-					}
-					const int bX0 = __builtin_ctzll(bandMask);
-					const int bX1 = 63 - __builtin_clzll(bandMask);
-					if (bandCount > 0 &&
-					    bands[bandCount - 1].y1 + 1 == bY0 &&
-					    bands[bandCount - 1].x0 == bX0 &&
-					    bands[bandCount - 1].x1 == bX1)
-					{
-						bands[bandCount - 1].y1 = bY1;
-					}
-					else
-					{
-						bands[bandCount].x0 = bX0;
-						bands[bandCount].x1 = bX1;
-						bands[bandCount].y0 = bY0;
-						bands[bandCount].y1 = bY1;
-						bandCount++;
-					}
-				}
-
-				if (bandCount == 1 &&
-				    bands[0].x0 <= bx0 && bands[0].x1 >= bx1 &&
-				    bands[0].y0 <= by0 && bands[0].y1 >= by1)
-				{
-					memcpy(&s_gpuTrimmedVertices[outVertexIndex], v, 6 * sizeof(GrVertex));
-					outVertexIndex += 6;
-					newCount += 6;
-				}
-				else
-				{
-					int emittedVerts = 0;
-					for (int b = 0; b < bandCount; b++)
-					{
-						int subUMin = bands[b].x0 << 2;
-						int subUMax = (bands[b].x1 << 2) + 4;
-						int subVMin = bands[b].y0 << 2;
-						int subVMax = (bands[b].y1 << 2) + 4;
-						if (subUMin < uMin) subUMin = uMin;
-						if (subUMax > uMax) subUMax = uMax;
-						if (subVMin < vMin) subVMin = vMin;
-						if (subVMax > vMax) subVMax = vMax;
-						if (subUMin >= subUMax || subVMin >= subVMax)
-						{
-							continue;
-						}
-						NativeGpu_EmitTrimmedSubQuad(&s_gpuTrimmedVertices[outVertexIndex],
-						                             &q0, &q1, &q3, u0, u1, v0, v1,
-						                             subUMin, subUMax, subVMin, subVMax);
-						outVertexIndex += 6;
-						newCount += 6;
-						emittedVerts += 6;
-					}
-					if (emittedVerts > 6)
-					{
-						extraBudget -= (emittedVerts - 6);
-					}
-				}
-				continue;
-			}
-
-			const int tightBx0 = __builtin_ctzll(unionMask);
-			const int tightBx1 = 63 - __builtin_clzll(unionMask);
-			if (tightBx0 <= bx0 && tightBx1 >= bx1 && firstBy <= by0 && lastBy >= by1)
-			{
-				memcpy(&s_gpuTrimmedVertices[outVertexIndex], v, 6 * sizeof(GrVertex));
-				outVertexIndex += 6;
-				newCount += 6;
-				continue;
-			}
-
-			int subUMin = tightBx0 << 2;
-			int subUMax = (tightBx1 << 2) + 4;
-			int subVMin = firstBy << 2;
-			int subVMax = (lastBy << 2) + 4;
-			if (subUMin < uMin) subUMin = uMin;
-			if (subUMax > uMax) subUMax = uMax;
-			if (subVMin < vMin) subVMin = vMin;
-			if (subVMax > vMax) subVMax = vMax;
-			if (subUMin >= subUMax || subVMin >= subVMax)
-			{
-				continue;
-			}
-			NativeGpu_EmitTrimmedSubQuad(&s_gpuTrimmedVertices[outVertexIndex],
-			                             &q0, &q1, &q3, u0, u1, v0, v1,
-			                             subUMin, subUMax, subVMin, subVMax);
-			outVertexIndex += 6;
-			newCount += 6;
-		}
-		split->startVertex = (u16)newStart;
-		split->numVerts = (u16)newCount;
-	}
-
-	s_gpuDrawVertices = s_gpuTrimmedVertices;
-	s_gpuDrawVertexCount = outVertexIndex;
-}
 #endif
 
 internal void SetPSXMaskState(u32 code)
@@ -3474,7 +3118,6 @@ internal void NativeGpu_DrawPreparedFrame(GrVertex *vertices, GPUDrawSplit *spli
 #ifdef __vita__
 	NativeGpu_ClassifyOpaqueTextureSplits();
 	NativeGpu_CoalesceNonOverlappingSemiTransSplits();
-	NativeGpu_TrimCachedQuads();
 	const bool depthBatchingReady = NativeGpu_BuildDepthBatches();
 	NativeRenderer_UpdateVertexBuffer(s_gpuDrawVertices, s_gpuDrawVertexCount);
 #else

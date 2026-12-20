@@ -167,8 +167,6 @@ struct NativeP4CacheEntry
 	u32 bufferPageVersion[2];
 	u32 bufferPaletteVersion[2];
 	u32 bufferWriteFrame[2];
-	u64 visibleBlockMask[64];
-	u64 stpBlockMask[64];
 	u8 activeBuffer;
 	b32 occupied;
 };
@@ -3358,19 +3356,9 @@ internal void NativeRenderer_UpdateP4Buffer(struct NativeP4CacheEntry *entry, in
 {
 	u8 *paletteOut = s_p4UploadData;
 	const u16 *palette = s_vram.cpuPixels + (size_t)clutRect->y * VRAM_WIDTH + clutRect->x;
-	u16 palVis = 0;
-	u16 palStp = 0;
 	for (int colorIndex = 0; colorIndex < 16; colorIndex++)
 	{
 		const u16 color = palette[colorIndex];
-		if (color != 0)
-		{
-			palVis |= (u16)(1u << colorIndex);
-			if ((color & 0x8000u) != 0)
-			{
-				palStp |= (u16)(1u << colorIndex);
-			}
-		}
 		u8 r = (u8)(color & 31);
 		u8 g = (u8)((color >> 5) & 31);
 		u8 b = (u8)((color >> 10) & 31);
@@ -3388,33 +3376,16 @@ internal void NativeRenderer_UpdateP4Buffer(struct NativeP4CacheEntry *entry, in
 		paletteOut[colorIndex * 4 + 3] = color == 0 ? 0 : (color & 0x8000) != 0 ? 255 : 128;
 	}
 
-	SDL_memset(entry->visibleBlockMask, 0, sizeof(entry->visibleBlockMask));
-	SDL_memset(entry->stpBlockMask, 0, sizeof(entry->stpBlockMask));
 	u8 *indicesOut = s_p4UploadData + NATIVE_P4_PALETTE_BYTES;
 	for (int row = 0; row < TPAGE_HEIGHT; row++)
 	{
 		const u32 *src32 = (const u32 *)(s_vram.cpuPixels + (size_t)(pageRect->y + row) * VRAM_WIDTH + pageRect->x);
 		u32 *dst32 = (u32 *)(indicesOut + row * (TPAGE_WIDTH / 2));
-		u64 visRow = 0;
-		u64 stpRow = 0;
 		for (int wordIndex = 0; wordIndex < (TPAGE_WIDTH / 2) / 4; wordIndex++)
 		{
 			const u32 packed = src32[wordIndex];
 			dst32[wordIndex] = ((packed & 0x0f0f0f0fu) << 4) | ((packed >> 4) & 0x0f0f0f0fu);
-			const u32 lo = packed & 0xffffu;
-			const u32 hi = packed >> 16;
-			const u32 m0 = (1u << (lo & 15u)) | (1u << ((lo >> 4) & 15u)) |
-			               (1u << ((lo >> 8) & 15u)) | (1u << ((lo >> 12) & 15u));
-			const u32 m1 = (1u << (hi & 15u)) | (1u << ((hi >> 4) & 15u)) |
-			               (1u << ((hi >> 8) & 15u)) | (1u << ((hi >> 12) & 15u));
-			const int bx = wordIndex * 2;
-			if ((m0 & palVis) != 0) visRow |= 1ull << bx;
-			if ((m0 & palStp) != 0) stpRow |= 1ull << bx;
-			if ((m1 & palVis) != 0) visRow |= 1ull << (bx + 1);
-			if ((m1 & palStp) != 0) stpRow |= 1ull << (bx + 1);
 		}
-		entry->visibleBlockMask[row >> 2] |= visRow;
-		entry->stpBlockMask[row >> 2] |= stpRow;
 	}
 
 	glActiveTexture(GL_TEXTURE0);
@@ -3426,9 +3397,9 @@ internal void NativeRenderer_UpdateP4Buffer(struct NativeP4CacheEntry *entry, in
 	entry->bufferPaletteVersion[bufferIndex] = entry->paletteVersion;
 }
 
-TextureID NativeRenderer_GetCachedP4Texture(int page, int clut, int superTurboTint)
+TextureID NativeRenderer_GetCachedP4TextureEx(int page, int clut, int superTurboTint,
+                                              int minU, int minV, int maxU, int maxV)
 {
-
 	if (page < 0 || page >= 32 || clut < 0)
 	{
 		return (0);
@@ -3467,6 +3438,16 @@ TextureID NativeRenderer_GetCachedP4Texture(int page, int clut, int superTurboTi
 		}
 	}
 
+	const int usedX = pageRect.x + (minU >> 2);
+	const int usedW = ((maxU >> 2) - (minU >> 2)) + 1;
+	const int usedY = pageRect.y + minV;
+	const int usedH = (maxV - minV) + 1;
+	if (NativeRenderer_HasGpuNewerVRAMTiles(usedX, usedY, usedW, usedH) ||
+	    NativeRenderer_HasGpuNewerVRAMTiles(clutRect.x, clutRect.y, clutRect.w, clutRect.h))
+	{
+		return (0);
+	}
+
 	if (entry != NULL && entry->texture[entry->activeBuffer] != 0 &&
 	    entry->bufferPageVersion[entry->activeBuffer] == entry->pageVersion &&
 	    entry->bufferPaletteVersion[entry->activeBuffer] == entry->paletteVersion)
@@ -3474,12 +3455,6 @@ TextureID NativeRenderer_GetCachedP4Texture(int page, int clut, int superTurboTi
 		entry->lastUse = ++s_p4CacheUseCounter;
 		entry->lastUseFrame = s_p4FrameSerial;
 		return (entry->texture[entry->activeBuffer]);
-	}
-
-	if (NativeRenderer_HasGpuNewerVRAMTiles(pageRect.x, pageRect.y, pageRect.w, pageRect.h) ||
-	    NativeRenderer_HasGpuNewerVRAMTiles(clutRect.x, clutRect.y, clutRect.w, clutRect.h))
-	{
-		return (0);
 	}
 
 	if (entry == NULL)
@@ -3558,17 +3533,20 @@ TextureID NativeRenderer_GetCachedP4Texture(int page, int clut, int superTurboTi
 	return (entry->texture[targetBuffer]);
 }
 
+TextureID NativeRenderer_GetCachedP4Texture(int page, int clut, int superTurboTint)
+{
+	return NativeRenderer_GetCachedP4TextureEx(page, clut, superTurboTint, 0, 0, 255, 255);
+}
+
 internal void NativeRenderer_UpdateP8Buffer(struct NativeP4CacheEntry *entry, int bufferIndex,
                                             int pageX, int pageY, int clutX, int clutY)
 {
 	u8 *paletteOut = s_p8UploadData;
-	u8 palClass[256];
 	const size_t clutBase = (size_t)clutY * VRAM_WIDTH + (size_t)clutX;
 	const size_t vramMask = (size_t)(VRAM_WIDTH * VRAM_HEIGHT - 1);
 	for (int colorIndex = 0; colorIndex < 256; colorIndex++)
 	{
 		const u16 color = s_vram.cpuPixels[(clutBase + (size_t)colorIndex) & vramMask];
-		palClass[colorIndex] = color == 0 ? 0u : ((color & 0x8000u) != 0 ? 3u : 1u);
 		u8 r = (u8)(color & 31);
 		u8 g = (u8)((color >> 5) & 31);
 		u8 b = (u8)((color >> 10) & 31);
@@ -3586,8 +3564,6 @@ internal void NativeRenderer_UpdateP8Buffer(struct NativeP4CacheEntry *entry, in
 		paletteOut[colorIndex * 4 + 3] = color == 0 ? 0 : (color & 0x8000) != 0 ? 255 : 128;
 	}
 
-	SDL_memset(entry->visibleBlockMask, 0, sizeof(entry->visibleBlockMask));
-	SDL_memset(entry->stpBlockMask, 0, sizeof(entry->stpBlockMask));
 	u8 *indicesOut = s_p8UploadData + NATIVE_P8_PALETTE_BYTES;
 	const int firstWords = (pageX + 128 <= VRAM_WIDTH) ? 128 : (VRAM_WIDTH - pageX);
 	const size_t firstBytes = (size_t)firstWords * 2;
@@ -3601,17 +3577,6 @@ internal void NativeRenderer_UpdateP8Buffer(struct NativeP4CacheEntry *entry, in
 		{
 			memcpy(dst + firstBytes, srcRow, secondBytes);
 		}
-		u64 visRow = 0;
-		u64 stpRow = 0;
-		for (int bx = 0; bx < 64; bx++)
-		{
-			const u8 c = palClass[dst[bx * 4 + 0]] | palClass[dst[bx * 4 + 1]] |
-			             palClass[dst[bx * 4 + 2]] | palClass[dst[bx * 4 + 3]];
-			if ((c & 1u) != 0) visRow |= 1ull << bx;
-			if ((c & 2u) != 0) stpRow |= 1ull << bx;
-		}
-		entry->visibleBlockMask[row >> 2] |= visRow;
-		entry->stpBlockMask[row >> 2] |= stpRow;
 	}
 
 	glActiveTexture(GL_TEXTURE0);
@@ -3753,31 +3718,6 @@ TextureID NativeRenderer_GetCachedP8Texture(int page, int clut, int superTurboTi
 	entry->bufferWriteFrame[targetBuffer] = s_p4FrameSerial;
 	entry->activeBuffer = (u8)targetBuffer;
 	return entry->texture[targetBuffer];
-}
-
-const u64 *NativeRenderer_GetCachedTextureBlockMask(TexFormat format, int page, int clut, int superTurboTint, int stpOnly)
-{
-	if (format == TF_8_BIT)
-	{
-		if (NativeRenderer_GetCachedP8Texture(page, clut, superTurboTint) == 0 ||
-		    s_p8LastLookupIndex < 0 || s_p8LastLookupIndex >= NATIVE_P8_CACHE_CAPACITY)
-		{
-			return NULL;
-		}
-		const struct NativeP4CacheEntry *entry = &s_p8Cache[s_p8LastLookupIndex];
-		return stpOnly ? entry->stpBlockMask : entry->visibleBlockMask;
-	}
-	if (format == TF_4_BIT)
-	{
-		if (NativeRenderer_GetCachedP4Texture(page, clut, superTurboTint) == 0 ||
-		    s_p4LastLookupIndex < 0 || s_p4LastLookupIndex >= NATIVE_P4_CACHE_CAPACITY)
-		{
-			return NULL;
-		}
-		const struct NativeP4CacheEntry *entry = &s_p4Cache[s_p4LastLookupIndex];
-		return stpOnly ? entry->stpBlockMask : entry->visibleBlockMask;
-	}
-	return NULL;
 }
 
 int NativeRenderer_GetPaletteProperties(TexFormat format, int clut)
@@ -4205,11 +4145,20 @@ internal void NativeRenderer_SyncGpuVRAMToCPU(int x, int y, int w, int h)
 	             readRect.w, readRect.h, VRAM_FORMAT, GL_UNSIGNED_BYTE, s_vitaVramTransferPixels);
 	for (int row = 0; row < readRect.h; row++)
 	{
+		const u64 rowBits = s_vram.gpuNewerRows[readRect.y + row];
+		if ((rowBits & rowMask) == 0)
+		{
+			continue;
+		}
 		const u8 *src = s_vitaVramTransferPixels + (size_t)row * readRect.w * 4;
 		u16 *dst = s_vram.cpuPixels + (size_t)(readRect.y + row) * VRAM_WIDTH + readRect.x;
 		for (int column = 0; column < readRect.w; column++)
 		{
-			dst[column] = (u16)(src[column * 4] | ((u16)src[column * 4 + 1] << 8));
+			const int tileX = (readRect.x + column) / NATIVE_VRAM_TILE_W;
+			if ((rowBits & (1ull << tileX)) != 0)
+			{
+				dst[column] = (u16)(src[column * 4] | ((u16)src[column * 4 + 1] << 8));
+			}
 		}
 	}
 #endif
