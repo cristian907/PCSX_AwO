@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef __vita__
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/threadmgr/lw_cond.h>
 #include <psp2/kernel/threadmgr/lw_mutex.h>
@@ -29,6 +30,7 @@ void Platform_PollHostEvents(void);
 void VitaCtrNativeRenderer_TrackFullOffscreenDraw(const GrVertex *vertices, int count, const DRAWENV *drawEnv);
 int VitaCtrNativeRenderer_HasMainCpuVRAMDirty(void);
 void VitaCtrNativeRenderer_SetFastBeginClear(u8 r, u8 g, u8 b);
+void VitaCtrNativeRenderer_UpdateDynamicResolution(u64 renderUs);
 TextureID NativeRenderer_GetCachedP4TextureEx(int page, int clut, int superTurboTint,
                                               int minU, int minV, int maxU, int maxV);
 #endif
@@ -408,9 +410,16 @@ internal int NativeGpu_BackendThreadMain(SceSize args, void *argp)
 					lead->drawPrimMode = 3;
 				}
 			}
+			const u64 frameStartUs = sceKernelGetProcessTimeWide();
 			Platform_BeginScene();
 			NativeGpu_DrawPreparedFrame(packet->vertices, packet->splits, packet->vertexCount, packet->splitCount);
 			Platform_EndScene();
+			if (!packet->blankDisplay && !packet->dispEnv.isrgb24 && s_pcsxRenderHadGeometry)
+			{
+				const u64 frameEndUs = sceKernelGetProcessTimeWide();
+				if (frameEndUs >= frameStartUs)
+					VitaCtrNativeRenderer_UpdateDynamicResolution(frameEndUs - frameStartUs);
+			}
 		}
 		else if (task != NULL)
 		{
@@ -2021,7 +2030,7 @@ internal void NativeGpu_SetSplitShaderState(const GPUDrawSplit *split, int semiT
 		if (cachedTexture != 0)
 		{
 			texture = cachedTexture;
-			cachedP4 = 1;
+			cachedP4 = split->psxDrawMaskSet ? 1 : 2;
 		}
 	}
 #endif

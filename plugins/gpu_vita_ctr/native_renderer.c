@@ -15,6 +15,7 @@ extern b32 NativeGhostInput_GetReplayOverlayState(u32 *buttonsHeld, u8 *stickLX,
 extern int NativeGpu_FrameUsesVRAMScanout(void);
 extern int NativeGpu_FrameHadWidescreenProjection(void);
 extern void NativeGpu_ResetWidescreenPresentation(void);
+extern int VitaCtrNativeGpu_RenderHadGeometry(void);
 
 #include "platform/native_assets.h"
 #include "platform/native_gpu.h"
@@ -463,7 +464,19 @@ global_variable int s_presentAspectH = 3;
 global_variable SDL_Rect s_presentViewport = {0, 0, 0, 0};
 global_variable int s_presentAspectMode = 0;
 #ifdef __vita__
-global_variable int s_resolutionScalePercent = 100;
+global_variable volatile int s_resolutionScalePercent = 100;
+global_variable volatile int s_resolutionScaleTarget = 100;
+global_variable volatile int s_dynamicResolutionEnabled = 0;
+global_variable volatile int s_dynResResetPending = 0;
+global_variable int s_dynResOverBudgetFrames = 0;
+global_variable int s_dynResUnderBudgetFrames = 0;
+global_variable int s_dynResHoldFrames = 0;
+global_variable int s_lastSwapUsedInterp = 0;
+global_variable int s_mainTargetValid = 0;
+global_variable RECT16 s_mainTargetRect = {0, 0, 0, 0};
+global_variable int s_mainTargetPreservedThisFrame = 0;
+global_variable int s_mainTargetModifiedThisFrame = 0;
+global_variable int s_storingMainTarget = 0;
 global_variable SDL_Rect s_postfxViewport = {0, 0, 0, 0};
 #endif
 
@@ -542,6 +555,14 @@ internal void NativeRenderer_InvalidateWidePages(int x, int y, int w, int h, Tex
 		    NativeRenderer_WidePageOverlaps(&page->rect, x, y, w, h))
 			page->valid = 0;
 	}
+}
+
+internal void NativeRenderer_InvalidateMainTarget(int x, int y, int w, int h)
+{
+	if (!s_mainTargetValid)
+		return;
+	if (w <= 0 || h <= 0 || NativeRenderer_WidePageOverlaps(&s_mainTargetRect, x, y, w, h))
+		s_mainTargetValid = 0;
 }
 
 internal struct NativeWidePage *NativeRenderer_FindWidePage(const RECT16 *rect)
@@ -748,6 +769,10 @@ void NativeRenderer_Shutdown(void)
 	NativeRenderer_DestroyRenderTarget(&s_mainRenderTarget);
 	NativeRenderer_DestroyRenderTarget(&s_offscreenRenderTarget);
 #ifdef __vita__
+	s_mainTargetValid = 0;
+	s_mainTargetPreservedThisFrame = 0;
+	s_mainTargetModifiedThisFrame = 0;
+	s_storingMainTarget = 0;
 	NativeRenderer_DestroyRenderTarget(&s_offscreenPageRenderTarget);
 	NativeRenderer_DestroyRenderTarget(&s_offscreenFullVramRenderTarget);
 	NativeRenderer_DestroyRenderTarget(&s_rgb24RenderTarget);
@@ -876,6 +901,10 @@ void NativeRenderer_BeginScene(void)
 	NativeRenderer_SetDepthState(0, 1);
 
 	NativeRenderer_UpdateVRAM();
+#ifdef __vita__
+	s_mainTargetPreservedThisFrame = 0;
+	s_mainTargetModifiedThisFrame = 0;
+#endif
 	// Page-backed frames must not initialize the unused main render target.
 	if (!NativeGpu_FrameUsesVRAMScanout())
 	{
@@ -883,6 +912,8 @@ void NativeRenderer_BeginScene(void)
 		if (s_fastBeginClearPending)
 		{
 			s_fastBeginClearPending = 0;
+			s_mainTargetModifiedThisFrame = 1;
+			s_mainTargetValid = 0;
 			const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
 			glDisable(GL_SCISSOR_TEST);
 			glClearColor(NativeRenderer_PSXColorComponentFloat(s_fastBeginClearR),
@@ -898,9 +929,36 @@ void NativeRenderer_BeginScene(void)
 #endif
 		if (!NativeGpu_GetRenderDrawEnv()->isbg)
 		{
+#ifdef __vita__
+			const RECT16 drawClip = NativeGpu_GetRenderDrawEnv()->clip;
+			if (s_mainTargetValid &&
+			    drawClip.x == s_mainTargetRect.x && drawClip.y == s_mainTargetRect.y &&
+			    drawClip.w == s_mainTargetRect.w && drawClip.h == s_mainTargetRect.h &&
+			    s_mainRenderTarget.logicalWidth == drawClip.w &&
+			    s_mainRenderTarget.logicalHeight == drawClip.h)
+			{
+				/* s_mainRenderTarget already holds the exact high-res contents of drawClip;
+				 * keep its color buffer intact instead of round-tripping through 1x VRAM. */
+				const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+				glDisable(GL_SCISSOR_TEST);
+				glClear(GL_DEPTH_BUFFER_BIT | (s_stencilEverUsed ? GL_STENCIL_BUFFER_BIT : 0));
+				if (previousScissorEnabled)
+				{
+					glEnable(GL_SCISSOR_TEST);
+				}
+				s_mainTargetPreservedThisFrame = 1;
+			}
+			else
+			{
+				NativeRenderer_LoadRenderTargetFromVRAM(&s_mainRenderTarget, drawClip.x, drawClip.y,
+				                                        s_mainRenderTarget.logicalWidth, s_mainRenderTarget.logicalHeight);
+				s_mainTargetValid = 0;
+			}
+#else
 			// Preserve CPU uploads for ordered draw-page and display-page composition.
 			NativeRenderer_LoadRenderTargetFromVRAM(&s_mainRenderTarget, NativeGpu_GetRenderDrawEnv()->clip.x, NativeGpu_GetRenderDrawEnv()->clip.y,
 			                                        s_mainRenderTarget.logicalWidth, s_mainRenderTarget.logicalHeight);
+#endif
 		}
 		else
 		{
@@ -1098,6 +1156,7 @@ internal void NativeRenderer_EnsureRenderTarget(struct NativeRenderTarget *targe
 		return;
 	}
 
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, target->texture);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, NATIVE_RENDER_TARGET_TYPE, NULL);
 	glBindTexture(GL_TEXTURE_2D, 0);
@@ -1110,10 +1169,44 @@ internal void NativeRenderer_EnsureRenderTarget(struct NativeRenderTarget *targe
 #endif
 	glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
+#ifdef __vita__
+	/* Re-attach the resized texture so vitaGL always rebuilds fb->colorbuffer,
+	 * fb->width/height/stride, fb->target, and fb->depthbuffer — even when
+	 * the CDRAM allocator reuses the exact same base address after freeing
+	 * the previous buffer. */
+	if (target->framebuffer != 0)
+	{
+		GLint previousFramebuffer = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousFramebuffer);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target->framebuffer);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target->texture, 0);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previousFramebuffer);
+	}
+#endif
+
 	target->width = width;
 	target->height = height;
+#ifdef __vita__
+	if (target == &s_mainRenderTarget)
+		s_mainTargetValid = 0;
+#endif
 	s_lastBoundTexture = (TextureID)-1;
 }
+
+#ifdef __vita__
+internal int NativeRenderer_EffectiveResolutionScale(int logicalWidth, int logicalHeight)
+{
+	const DISPENV *display = NativeGpu_GetRenderDispEnv();
+	const int dispW = display ? display->disp.w : 0;
+	const int dispH = display ? display->disp.h : 0;
+	/* Keep hi-res 2D interlaced menus (e.g. GT2 512x480 / 640x480) at full 100%
+	 * native resolution so downscaling never drops pixel columns/rows or causes
+	 * vertical strip seams. Standard PS1 3D gameplay (<= 384x288) still scales. */
+	if (logicalWidth >= 512 || logicalHeight > 288 || dispW >= 512 || dispH > 288)
+		return 100;
+	return s_resolutionScalePercent;
+}
+#endif
 
 internal void NativeRenderer_BindMainRenderTarget(void)
 {
@@ -1135,10 +1228,11 @@ internal void NativeRenderer_BindMainRenderTarget(void)
 	}
 #endif
 #ifdef __vita__
-	if (s_resolutionScalePercent > 0 && s_resolutionScalePercent < 100)
+	const int effectiveScale = NativeRenderer_EffectiveResolutionScale(logicalWidth, logicalHeight);
+	if (effectiveScale > 0 && effectiveScale < 100)
 	{
-		physicalWidth = (physicalWidth * s_resolutionScalePercent + 50) / 100;
-		physicalHeight = (physicalHeight * s_resolutionScalePercent + 50) / 100;
+		physicalWidth = (physicalWidth * effectiveScale + 50) / 100;
+		physicalHeight = (physicalHeight * effectiveScale + 50) / 100;
 		physicalWidth = (physicalWidth + 15) & ~15;
 		physicalHeight = (physicalHeight + 1) & ~1;
 		if (physicalWidth < 64)
@@ -1355,6 +1449,9 @@ internal void NativeRenderer_ApplyMainCpuVRAMPage(int clipX, int clipY)
 
 		glViewport(viewportX0, s_mainRenderTarget.height - viewportBottom, viewportW, viewportH);
 		NativeRenderer_DrawVRAMRegion(x0, y0, x1 - x0, y1 - y0);
+#ifdef __vita__
+		s_mainTargetModifiedThisFrame = 1;
+#endif
 	}
 
 	NativeRenderer_ClearMainCpuDirty();
@@ -1535,6 +1632,7 @@ internal void NativeRenderer_GpuPackTextureToVRAM(TextureID sourceTexture, int x
 global_variable GTEShader s_gteShaderVariants[4][NATIVE_PSX_SHADER_VARIANT_COUNT];
 global_variable GTEShader s_gteCachedP4ShaderVariants[NATIVE_PSX_SHADER_VARIANT_COUNT];
 global_variable GTEShader s_gteCachedP4FullyOpaqueShaderVariants[3];
+global_variable GTEShader s_gteCachedP4StpNoDiscardShaderVariants[2];
 global_variable GTEShader s_gteFullyOpaqueShaderVariants[2][3];
 global_variable GTEShader s_gteUntexturedShaderVariants[3];
 #else
@@ -1582,6 +1680,13 @@ internal void NativeRenderer_DestroyPSXShaders(void)
 		if (s_gteCachedP4FullyOpaqueShaderVariants[variant].shader != 0)
 		{
 			glDeleteProgram(s_gteCachedP4FullyOpaqueShaderVariants[variant].shader);
+		}
+	}
+	for (int variant = 0; variant < 2; variant++)
+	{
+		if (s_gteCachedP4StpNoDiscardShaderVariants[variant].shader != 0)
+		{
+			glDeleteProgram(s_gteCachedP4StpNoDiscardShaderVariants[variant].shader);
 		}
 	}
 	for (int format = TF_4_BIT; format <= TF_8_BIT; format++)
@@ -1860,6 +1965,9 @@ global_variable const char *gte_shader_cached_p4 =
     "\t\tvec4 color = texture2D(s_texture, v_texcoord.zw);\n"
     "#ifdef PSX_FULLY_OPAQUE\n"
     "\t\tfloat sampledStp = step(0.75, color.a);\n"
+    "#elif defined(PSX_PASS_STP_NODISCARD)\n"
+    "\t\tfloat sampledStp = step(0.75, color.a);\n"
+    "\t\tcolor.rgb *= sampledStp;\n"
     "#elif defined(PSX_PASS_STP)\n"
     "\t\tif (color.a < 0.75) { discard; }\n"
     "\t\tfloat sampledStp = 1.0;\n"
@@ -2278,6 +2386,15 @@ internal void NativeRenderer_InitialisePSXShaders(void)
 		NativeRenderer_CompilePSXShader(&s_gteCachedP4FullyOpaqueShaderVariants[variant], gte_shader_cached_p4,
 		                                fullyOpaqueVariantDefines[variant]);
 	}
+	local_persist const char *cachedP4StpNoDiscardDefines[2] = {
+	    "#define PSX_PASS_STP_NODISCARD\n",
+	    "#define PSX_PASS_STP_NODISCARD\n#define PSX_BLEND_QUARTER\n",
+	};
+	for (int variant = 0; variant < 2; variant++)
+	{
+		NativeRenderer_CompilePSXShader(&s_gteCachedP4StpNoDiscardShaderVariants[variant], gte_shader_cached_p4,
+		                                cachedP4StpNoDiscardDefines[variant]);
+	}
 	for (int format = TF_4_BIT; format <= TF_8_BIT; format++)
 	{
 		for (int variant = 0; variant < 3; variant++)
@@ -2302,7 +2419,7 @@ internal void NativeRenderer_InitialisePSXShaders(void)
 }
 
 #ifdef __vita__
-global_variable const char *ctr_pack_shader = "#ifdef VERTEX\n"
+global_variable const char *ctr_pack_shader = "// fp32\n#ifdef VERTEX\n"
                                               "attribute vec2 a_position;\n"
                                               "varying vec2 v_uv;\n"
                                               "uniform int flipY;\n"
@@ -2325,7 +2442,7 @@ global_variable const char *ctr_pack_shader = "#ifdef VERTEX\n"
                                               "}\n"
                                               "#endif\n";
 
-global_variable const char *ctr_present_vram_shader = "#ifdef VERTEX\n"
+global_variable const char *ctr_present_vram_shader = "// fp32\n#ifdef VERTEX\n"
                                                       "attribute vec2 a_position;\n"
                                                       "varying vec2 v_uv;\n"
                                                       "uniform vec4 sourceRect;\n"
@@ -2369,7 +2486,7 @@ global_variable const char *ctr_pack_shader = "#ifdef VERTEX\n"
                                               "#endif\n";
 
 // NOTE(aalhendi): Expand packed VRAM without losing bit 15. Internal render targets carry that PS1 STP/mask bit in alpha so packing them is lossless.
-global_variable const char *ctr_present_vram_shader = "#ifdef VERTEX\n"
+global_variable const char *ctr_present_vram_shader = "// fp32\n#ifdef VERTEX\n"
                                                       "attribute vec2 a_position;\n"
                                                       "varying vec2 v_uv;\n"
                                                       "uniform vec4 sourceRect;\n"
@@ -2449,7 +2566,7 @@ global_variable const char *ctr_present_rgb24_composite_shader = "#ifdef VERTEX\
 #endif
 
 #ifdef __vita__
-global_variable const char *ctr_present_rgba_shader = "#ifdef VERTEX\n"
+global_variable const char *ctr_present_rgba_shader = "// fp32\n#ifdef VERTEX\n"
                                                        "attribute vec2 a_position;\n"
                                                        "varying vec2 v_uv;\n"
                                                        "void main() {\n"
@@ -2507,7 +2624,7 @@ global_variable const char *ctr_present_rgba_shader = "#ifdef VERTEX\n"
 #endif
 
 #ifdef __vita__
-global_variable const char *ctr_vram_upload_shader = "#ifdef VERTEX\n"
+global_variable const char *ctr_vram_upload_shader = "// fp32\n#ifdef VERTEX\n"
                                                     "attribute vec2 a_position;\n"
                                                     "uniform vec4 targetRect;\n"
                                                     "varying vec2 v_uv;\n"
@@ -2522,7 +2639,7 @@ global_variable const char *ctr_vram_upload_shader = "#ifdef VERTEX\n"
                                                     "void main() { gl_FragColor = texture2D(s_src, v_uv); }\n"
                                                     "#endif\n";
 
-global_variable const char *ctr_vram_blit_shader = "#ifdef VERTEX\n"
+global_variable const char *ctr_vram_blit_shader = "// fp32\n#ifdef VERTEX\n"
                                                    "attribute vec2 a_position;\n"
                                                    "uniform vec4 targetRect;\n"
                                                    "uniform vec4 sourceRect;\n"
@@ -2549,6 +2666,11 @@ internal void NativeRenderer_InitVRAMPipelines(void)
 {
 	local_persist const float quad[12] = {-1.f, -1.f, -1.f, 1.f, 1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f, -1.f};
 
+#ifdef __vita__
+	/* Compile fullscreen VRAM pack/blit/present shaders with FP32 precision so
+	 * 1024x512 VRAM UV coordinates never suffer FP16 quantization or round-trip drift. */
+	vglUseLowPrecision(GL_FALSE);
+#endif
 	s_packShader = NativeRenderer_Shader_Compile(ctr_pack_shader, false, NULL);
 	glUseProgram(s_packShader);
 	const GLint packSrcLoc = glGetUniformLocation(s_packShader, "s_src");
@@ -2616,6 +2738,7 @@ internal void NativeRenderer_InitVRAMPipelines(void)
 		s_vramBlitSetMsbLoc = glGetUniformLocation(s_vramBlitShader, "setMsb");
 	}
 	glUseProgram(0);
+	vglUseLowPrecision(GL_TRUE);
 #endif
 
 	glGenVertexArrays(1, &s_vramQuadVAO);
@@ -2935,12 +3058,28 @@ void NativeRenderer_SetTexture(TextureID texture, TexFormat texFormat, int semiT
 	GTEShader *shader;
 	if (cachedP4)
 	{
+		/* Transparent texels in P4/P8 caches have RGB=0 and A=0. For additive/subtractive
+		 * blends when stencil and draw-mask-set are unused, dst +/- 0 == dst with depth
+		 * writes disabled, so skipping discard avoids SGX543 ISP punch-through stalls. */
+		const int additiveNoDiscard = (cachedP4 >= 2) && !s_stencilEverUsed &&
+		                              (blendMode == BM_ADD || blendMode == BM_ADD_QUATER_SOURCE ||
+		                               blendMode == BM_SUBTRACT);
 		if (textureFullyOpaque && semiTransPass != 3)
 		{
 			const int opaqueVariant = blendMode == BM_AVERAGE              ? NATIVE_PSX_SHADER_OPAQUE_AVERAGE
 			                          : blendMode == BM_ADD_QUATER_SOURCE ? NATIVE_PSX_SHADER_OPAQUE_QUARTER
 			                                                               : NATIVE_PSX_SHADER_OPAQUE;
 			shader = &s_gteCachedP4FullyOpaqueShaderVariants[opaqueVariant];
+		}
+		else if (additiveNoDiscard && semiTransPass == 0)
+		{
+			const int opaqueVariant = blendMode == BM_ADD_QUATER_SOURCE ? NATIVE_PSX_SHADER_OPAQUE_QUARTER
+			                                                            : NATIVE_PSX_SHADER_OPAQUE;
+			shader = &s_gteCachedP4FullyOpaqueShaderVariants[opaqueVariant];
+		}
+		else if (additiveNoDiscard && semiTransPass == 2)
+		{
+			shader = &s_gteCachedP4StpNoDiscardShaderVariants[blendMode == BM_ADD_QUATER_SOURCE ? 1 : 0];
 		}
 		else
 		{
@@ -3891,6 +4030,7 @@ internal void NativeRenderer_MarkVRAMDirty(int x, int y, int w, int h)
 
 #ifdef __vita__
 	NativeRenderer_InvalidateWidePages(rect.x, rect.y, rect.w, rect.h, 0);
+	NativeRenderer_InvalidateMainTarget(rect.x, rect.y, rect.w, rect.h);
 	NativeRenderer_InvalidateP4CacheRect(&rect);
 	NativeRenderer_InvalidatePaletteCacheRows(&rect);
 #endif
@@ -3920,6 +4060,8 @@ internal void NativeRenderer_MarkGpuVRAMNewer(int x, int y, int w, int h)
 	}
 
 #ifdef __vita__
+	if (!s_storingMainTarget)
+		NativeRenderer_InvalidateMainTarget(rect.x, rect.y, rect.w, rect.h);
 	NativeRenderer_InvalidateP4CacheRect(&rect);
 	NativeRenderer_InvalidatePaletteCacheRows(&rect);
 #endif
@@ -4332,10 +4474,11 @@ internal void NativeRenderer_SetOffscreenStateTarget(const RECT16 *offscreenRect
 		{
 			int wideW = NATIVE_WIDE_PAGE_WIDTH;
 			int wideH = NATIVE_WIDE_PAGE_HEIGHT;
-			if (s_resolutionScalePercent > 0 && s_resolutionScalePercent < 100)
+			const int effectiveScale = NativeRenderer_EffectiveResolutionScale(offscreenRect->w, offscreenRect->h);
+			if (effectiveScale > 0 && effectiveScale < 100)
 			{
-				wideW = ((wideW * s_resolutionScalePercent + 50) / 100 + 15) & ~15;
-				wideH = ((wideH * s_resolutionScalePercent + 50) / 100 + 1) & ~1;
+				wideW = ((wideW * effectiveScale + 50) / 100 + 15) & ~15;
+				wideH = ((wideH * effectiveScale + 50) / 100 + 1) & ~1;
 				if (wideW < 64) wideW = 64;
 				if (wideH < 64) wideH = 64;
 			}
@@ -4590,8 +4733,33 @@ internal void NativeRenderer_GpuPackTextureToVRAM(TextureID sourceTexture, int x
 // NOTE(aalhendi): PS1 draws into VRAM and can texture from that same VRAM. Native mirrors that by flushing pending CPU VRAM writes, then packing the presented framebuffer into the persistent RG8 VRAM texture. CPU-side VRAM reads pull from that packed texture lazily, avoiding the old per-frame GPU->CPU->GPU round trip.
 void NativeRenderer_StoreFrameBuffer(int x, int y, int w, int h)
 {
+#ifdef __vita__
+	if (s_mainTargetPreservedThisFrame && !s_mainTargetModifiedThisFrame &&
+	    !VitaCtrNativeGpu_RenderHadGeometry() && s_mainTargetValid &&
+	    x == s_mainTargetRect.x && y == s_mainTargetRect.y &&
+	    w == s_mainTargetRect.w && h == s_mainTargetRect.h)
+	{
+		return;
+	}
+	s_storingMainTarget = 1;
 	NativeRenderer_GpuPackTextureToVRAM(s_mainRenderTarget.texture, x, y, w, h, true, NULL);
-
+	s_storingMainTarget = 0;
+	if (w > 0 && h > 0 &&
+	    w == s_mainRenderTarget.logicalWidth && h == s_mainRenderTarget.logicalHeight)
+	{
+		s_mainTargetRect.x = (s16)x;
+		s_mainTargetRect.y = (s16)y;
+		s_mainTargetRect.w = (s16)w;
+		s_mainTargetRect.h = (s16)h;
+		s_mainTargetValid = 1;
+	}
+	else
+	{
+		s_mainTargetValid = 0;
+	}
+#else
+	NativeRenderer_GpuPackTextureToVRAM(s_mainRenderTarget.texture, x, y, w, h, true, NULL);
+#endif
 }
 
 void NativeRenderer_CopyVRAM(u16 *src, int x, int y, int w, int h, int dst_x, int dst_y)
@@ -4675,6 +4843,9 @@ int NativeRenderer_RestoreVRAMState(const void *src, int srcSize)
 	s_offscreenRenderTarget.logicalWidth = 0;
 	s_offscreenRenderTarget.logicalHeight = 0;
 #ifdef __vita__
+	s_mainTargetValid = 0;
+	s_mainTargetPreservedThisFrame = 0;
+	s_mainTargetModifiedThisFrame = 0;
 	s_offscreenPageRenderTarget.width = 0;
 	s_offscreenPageRenderTarget.height = 0;
 	s_offscreenPageRenderTarget.logicalWidth = 0;
@@ -4861,14 +5032,15 @@ internal void NativeRenderer_PresentWidePages(int displayX, int displayY, int di
 		glViewport(left, bottom, right - left, top - bottom);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, page->target.texture);
-		if (s_resolutionScalePercent < 100)
+		const int useLinear = page->target.width < (right - left) || page->target.height < (top - bottom);
+		if (useLinear)
 		{
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		}
 		glBindVertexArray(s_vramQuadVAO);
 		NativeRenderer_DrawTriangles(0, 2);
-		if (s_resolutionScalePercent < 100)
+		if (useLinear)
 		{
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -4885,6 +5057,18 @@ void NativeRenderer_PresentVRAMRect(int displayX, int displayY, int displayW, in
 	{
 		return;
 	}
+
+#ifdef __vita__
+	if (s_mainTargetValid &&
+	    s_mainTargetRect.x == displayX && s_mainTargetRect.y == displayY &&
+	    s_mainTargetRect.w == displayW && s_mainTargetRect.h == displayH &&
+	    s_mainRenderTarget.logicalWidth == displayW && s_mainRenderTarget.logicalHeight == displayH &&
+	    s_mainRenderTarget.width > 0 && s_mainRenderTarget.height > 0)
+	{
+		NativeRenderer_PresentMainRenderTarget();
+		return;
+	}
+#endif
 
 	NativeRenderer_UpdateVRAM();
 	const SDL_Rect viewport = s_presentAspectMode == 2 && !NativeGpu_FrameHadWidescreenProjection() ?
@@ -5012,7 +5196,8 @@ void NativeRenderer_PresentMainRenderTarget(void)
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, s_mainRenderTarget.texture);
 #ifdef __vita__
-	if (s_resolutionScalePercent < 100)
+	const int useLinear = s_mainRenderTarget.width < viewport.w || s_mainRenderTarget.height < viewport.h;
+	if (useLinear)
 	{
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -5025,7 +5210,7 @@ void NativeRenderer_PresentMainRenderTarget(void)
 	glBindVertexArray(s_vramQuadVAO);
 	NativeRenderer_DrawTriangles(0, 2);
 #ifdef __vita__
-	if (s_resolutionScalePercent < 100)
+	if (useLinear)
 	{
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -5591,12 +5776,14 @@ void NativeRenderer_SwapWindow(void)
 	NativeRenderer_FinishPostProcessingFrame();
 	if (VitaFrameInterp_Present())
 	{
+		s_lastSwapUsedInterp = 1;
 		s_previousShader = (ShaderID)-1;
 		s_lastBoundTexture = (TextureID)-1;
 		s_previousScissorState = 0;
 		NativeRenderer_InvalidateScissorRectCache();
 		return;
 	}
+	s_lastSwapUsedInterp = 0;
 	vglSwapBuffers(GL_FALSE);
 #else
 	SDL_GL_SwapWindow(g_window);
@@ -5871,6 +6058,7 @@ void VitaCtrNativeRenderer_SetAspectMode(int mode)
 	s_presentAspectMode = mode;
 	NativeGpu_ResetWidescreenPresentation();
 #ifdef __vita__
+	s_mainTargetValid = 0;
 	for (int i = 0; i < NATIVE_WIDE_PAGE_COUNT; i++)
 		s_widePages[i].valid = 0;
 #endif
@@ -5886,6 +6074,8 @@ void VitaCtrNativeRenderer_SetResolutionScale(int percent)
 #ifdef __vita__
 	if (percent != 50 && percent != 67 && percent != 75 && percent != 100)
 		percent = 100;
+	s_resolutionScaleTarget = percent;
+	s_dynResResetPending = 1;
 	if (s_resolutionScalePercent == percent)
 		return;
 	s_resolutionScalePercent = percent;
@@ -5895,6 +6085,118 @@ void VitaCtrNativeRenderer_SetResolutionScale(int percent)
 	(void)percent;
 #endif
 }
+
+void VitaCtrNativeRenderer_SetDynamicResolution(int enabled)
+{
+#ifdef __vita__
+	const int next = enabled ? 1 : 0;
+	if (s_dynamicResolutionEnabled == next && s_resolutionScalePercent == s_resolutionScaleTarget)
+		return;
+	s_dynamicResolutionEnabled = next;
+	s_dynResResetPending = 1;
+	if (s_resolutionScalePercent != s_resolutionScaleTarget)
+	{
+		s_resolutionScalePercent = s_resolutionScaleTarget;
+		for (int i = 0; i < NATIVE_WIDE_PAGE_COUNT; i++)
+			s_widePages[i].valid = 0;
+	}
+#else
+	(void)enabled;
+#endif
+}
+
+#ifdef __vita__
+internal int NativeRenderer_StepDownScale(int target)
+{
+	if (target >= 100)
+		return 75;
+	if (target >= 75)
+		return 67;
+	return 50;
+}
+
+void VitaCtrNativeRenderer_UpdateDynamicResolution(u64 renderUs)
+{
+	const int target = s_resolutionScaleTarget;
+	if (s_dynResResetPending)
+	{
+		s_dynResResetPending = 0;
+		s_dynResOverBudgetFrames = 0;
+		s_dynResUnderBudgetFrames = 0;
+		s_dynResHoldFrames = 0;
+		if (s_resolutionScalePercent != target)
+		{
+			s_resolutionScalePercent = target;
+			for (int i = 0; i < NATIVE_WIDE_PAGE_COUNT; i++)
+				s_widePages[i].valid = 0;
+		}
+		return;
+	}
+
+	if (!s_dynamicResolutionEnabled || target <= 50)
+	{
+		if (s_resolutionScalePercent != target)
+		{
+			s_resolutionScalePercent = target;
+			for (int i = 0; i < NATIVE_WIDE_PAGE_COUNT; i++)
+				s_widePages[i].valid = 0;
+		}
+		return;
+	}
+
+	/* Account for Frame Interpolation's 2-VBlank double swap vs normal 1-VBlank pacing. */
+	const u64 highUs = s_lastSwapUsedInterp ? 36500ULL : 19500ULL;
+	const u64 lowUs = s_lastSwapUsedInterp ? 28500ULL : 13500ULL;
+	const int steppedDown = NativeRenderer_StepDownScale(target);
+
+	if (s_resolutionScalePercent >= target)
+	{
+		if (renderUs > highUs)
+		{
+			if (++s_dynResOverBudgetFrames >= 3)
+			{
+				s_resolutionScalePercent = steppedDown;
+				s_dynResOverBudgetFrames = 0;
+				s_dynResUnderBudgetFrames = 0;
+				s_dynResHoldFrames = 60;
+				for (int i = 0; i < NATIVE_WIDE_PAGE_COUNT; i++)
+					s_widePages[i].valid = 0;
+			}
+		}
+		else
+		{
+			s_dynResOverBudgetFrames = 0;
+		}
+	}
+	else
+	{
+		if (renderUs > highUs)
+		{
+			s_dynResHoldFrames = 45;
+			s_dynResUnderBudgetFrames = 0;
+		}
+		else if (s_dynResHoldFrames > 0)
+		{
+			s_dynResHoldFrames--;
+		}
+		else if (renderUs < lowUs)
+		{
+			if (++s_dynResUnderBudgetFrames >= 30)
+			{
+				s_resolutionScalePercent = target;
+				s_dynResOverBudgetFrames = 0;
+				s_dynResUnderBudgetFrames = 0;
+				for (int i = 0; i < NATIVE_WIDE_PAGE_COUNT; i++)
+					s_widePages[i].valid = 0;
+			}
+		}
+		else
+		{
+			s_dynResUnderBudgetFrames = 0;
+		}
+	}
+}
+#endif
 
 void VitaCtrNativeRenderer_CopyGuestVRAM(const u16 *src, int x, int y, int w, int h)
 {

@@ -68,6 +68,7 @@ extern void VitaCtrNativeGpu_SetDisplayEnv(int x, int y, int w, int h, int scree
 extern void VitaCtrNativeRenderer_SetPresentationAspect(int width, int height);
 extern void VitaCtrNativeRenderer_SetAspectMode(int mode);
 extern void VitaCtrNativeRenderer_SetResolutionScale(int percent);
+extern void VitaCtrNativeRenderer_SetDynamicResolution(int enabled);
 extern const char *VitaSettings_GetOption(const char *key);
 extern void VitaCtrNativeRenderer_CopyGuestVRAM(const u16 *src, int x, int y, int w, int h);
 extern void VitaCtrNativeRenderer_MoveVRAM(int sx, int sy, int dx, int dy, int w, int h, int setMsb);
@@ -362,12 +363,12 @@ int StoreImage(RECT16 *rect, uint32_t *p)
     return 0;
 }
 
-static uint32_t normalize_gp0_xy(uint32_t word)
+static inline uint32_t normalize_gp0_xy(uint32_t word)
 {
-    int x = word & 0x7ff;
-    int y = (word >> 16) & 0x7ff;
-    if (x & 0x400) x -= 0x800;
-    if (y & 0x400) y -= 0x800;
+    if ((word & 0xf800f800u) == 0)
+        return word;
+    const int32_t x = (int32_t)((word & 0x7ffu) ^ 0x400u) - 0x400;
+    const int32_t y = (int32_t)(((word >> 16) & 0x7ffu) ^ 0x400u) - 0x400;
     return (uint16_t)x | ((uint32_t)(uint16_t)y << 16);
 }
 
@@ -376,7 +377,7 @@ static void normalize_gp0_coordinates(uint32_t *words, int count)
     const unsigned command = words[0] >> 24;
     if ((command & 0xe0) == 0x20) {
         const int vertices = (command & 8) ? 4 : 3;
-        const int stride = 1 + !!(command & 4) + !!(command & 16);
+        const int stride = 1 + ((command >> 2) & 1) + ((command >> 4) & 1);
         for (int i = 0, offset = 1; i < vertices && offset < count; i++, offset += stride)
             words[offset] = normalize_gp0_xy(words[offset]);
     } else if ((command & 0xe0) == 0x40) {
@@ -393,11 +394,60 @@ static void normalize_gp0_coordinates(uint32_t *words, int count)
 
 static void submit_gp0_packet(const uint32_t *words, int count)
 {
-    uint32_t packet[257];
-
     if (!s_context_ready || !words || count <= 0 || count > 255)
         return;
 
+    const uint32_t w0 = words[0];
+    if (w0 == 0)
+        return;
+
+    const unsigned command = w0 >> 24;
+
+    /* Fast path: DrawEnv (0xE0..0xEF) and FillRect (0x02) never touch the P_TAG
+     * header or mutate payload words, and do not sign-extend coordinates. */
+    if ((command & 0xf0u) == 0xe0u || command == 0x02u) {
+        ParseTaglessPrimitive((u32 *)words);
+        return;
+    }
+
+    /* Fast path for polygons (0x20..0x3F): zero-copy when all vertex XY values
+     * are already normalized (bits 15:11 clear), otherwise tiny 13-word copy. */
+    if ((command & 0xe0u) == 0x20u && count <= 12) {
+        const int vertices = (command & 8u) ? 4 : 3;
+        const int stride = 1 + (int)((command >> 2) & 1u) + (int)((command >> 4) & 1u);
+        uint32_t dirty = 0;
+        for (int i = 0, offset = 1; i < vertices && offset < count; i++, offset += stride)
+            dirty |= words[offset];
+        if ((dirty & 0xf800f800u) == 0) {
+            ParseTaglessPrimitive((u32 *)words);
+            return;
+        }
+        uint32_t small[13];
+        small[0] = ((uint32_t)count << 24) | 0x00ffffffu;
+        for (int i = 0; i < count; i++)
+            small[i + 1] = words[i];
+        for (int i = 0, offset = 1; i < vertices && offset < count; i++, offset += stride)
+            small[offset + 1] = normalize_gp0_xy(small[offset + 1]);
+        ParseTaglessPrimitive((u32 *)(small + 1));
+        return;
+    }
+
+    /* Fast path for sprites/tiles (0x60..0x7F): zero-copy when XY is clean. */
+    if ((command & 0xe0u) == 0x60u && count <= 4) {
+        if (count <= 1 || (words[1] & 0xf800f800u) == 0) {
+            ParseTaglessPrimitive((u32 *)words);
+            return;
+        }
+        uint32_t small[5];
+        small[0] = ((uint32_t)count << 24) | 0x00ffffffu;
+        for (int i = 0; i < count; i++)
+            small[i + 1] = words[i];
+        small[2] = normalize_gp0_xy(small[2]);
+        ParseTaglessPrimitive((u32 *)(small + 1));
+        return;
+    }
+
+    uint32_t packet[257];
     packet[0] = ((uint32_t)count << 24) | 0x00ffffffu;
     memcpy(packet + 1, words, (size_t)count * sizeof(uint32_t));
     /* GP0 ignores coordinate bits 15:11. Normalize only geometry here;
@@ -436,6 +486,8 @@ static void backend_renderer_init(void *arg)
     else if (res_scale && strcmp(res_scale, "50") == 0)
         scale_percent = 50;
     VitaCtrNativeRenderer_SetResolutionScale(scale_percent);
+    const char *dyn_res = VitaSettings_GetOption("vita_dynamic_resolution");
+    VitaCtrNativeRenderer_SetDynamicResolution(dyn_res && strcmp(dyn_res, "enabled") == 0);
     VitaCtrNativeRenderer_CopyGuestVRAM(s_guest_vram, 0, 0, 1024, 512);
     NativeRenderer_UpdateVRAM();
     task->result = 1;

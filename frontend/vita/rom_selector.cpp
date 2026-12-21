@@ -53,6 +53,7 @@ extern "C" void NativeGpu_RunBackendTaskSync(void (*task)(void *), void *arg);
 extern "C" void VitaCtrNativeRenderer_PresentCurrentFrame(void);
 extern "C" void VitaCtrNativeRenderer_SetAspectMode(int mode);
 extern "C" void VitaCtrNativeRenderer_SetResolutionScale(int percent);
+extern "C" void VitaCtrNativeRenderer_SetDynamicResolution(int enabled);
 extern "C" void NativeRenderer_SwapWindow(void);
 
 struct RomEntry {
@@ -259,6 +260,7 @@ static const SelectorOption k_selector_options[] = {
     { "VIDEO", "Aspect Ratio", "4:3 is the original output. 16:9 Stretched fills the screen by stretching 4:3. 16:9 Unstretched is exclusive to High Octane and uses an experimental widescreen projection that may show culling or background artifacts.", "vita_aspect_ratio", k_aspect_choices, 3, false },
     { "VIDEO", "Renderer", "ReARMed is the original NEON software rasterizer; High Octane uses the Vita GPU through vitaGL. Applied when starting or restarting a game.", "vita_renderer", k_renderer_choices, 2, false },
     { "VIDEO", "Internal Resolution", "High Octane only: scales the internal 3D render target. Lowering to 75%, 67% or 50% greatly improves GPU fillrate in heavy smoke/transparency scenes. Takes effect immediately.", "vita_resolution_scale", k_resolution_scale_choices, 4, false },
+    { "VIDEO", "Dynamic Resolution", "High Octane only: automatically steps internal resolution down one level (e.g. 544p to 408p) during sustained GPU spikes and restores it once load clears. Takes effect immediately.", "vita_dynamic_resolution", k_toggle_choices, 2, false },
     { "VIDEO", "MSAA", "High Octane only: hardware anti-aliasing level. Lowering to 2x or Off improves GPU fillrate in heavy effects like smoke. Applied on game start or restart.", "vita_msaa", k_msaa_choices, 4, false },
     { "VIDEO", "Frame Generation", "High Octane only: generates intermediate display frames for games rendering near 25-30 FPS. Optical Flow estimates motion between frames. Adds latency and GPU load; disabled when post-processing is enabled.", "vita_frame_interpolation", k_frame_interpolation_choices, 3, false },
     { "VIDEO", "Enhanced Resolution", "NEON only: renders supported low-resolution 3D scenes at 2x internal resolution. Increases CPU and memory usage; may introduce graphical artifacts. Applied on game start/restart.", "pcsx_rearmed_neon_enhancement_enable", k_toggle_choices, 2, false },
@@ -322,7 +324,8 @@ static int selector_option_count(void)
     for (size_t i = 0; i < sizeof(k_selector_options) / sizeof(k_selector_options[0]); ++i)
         if (selector_option_visible(k_selector_options[i]))
             ++count;
-    return count + VitaCheats_Count();
+    const int cheats = VitaCheats_Count();
+    return count + (cheats > 0 ? cheats + 1 : 0);
 }
 
 static const SelectorOption &selector_visible_option(int index)
@@ -334,15 +337,29 @@ static const SelectorOption &selector_visible_option(int index)
         if (index-- == 0)
             return k_selector_options[i];
     }
-    if (index >= 0 && index < VitaCheats_Count()) {
-        s_cheat_option.category = "CHEATS";
-        s_cheat_option.label = VitaCheats_GetName(index);
-        s_cheat_option.description = "GameShark/DuckStation cheat from ux0:data/pcsx-awo/cheats/. Takes effect immediately.";
-        s_cheat_option.key = "__vita_cheat__";
-        s_cheat_option.choices = NULL;
-        s_cheat_option.choice_count = index;
-        s_cheat_option.psx_clock = false;
-        return s_cheat_option;
+    const int cheats = VitaCheats_Count();
+    if (cheats > 0) {
+        if (index == 0) {
+            s_cheat_option.category = "CHEATS";
+            s_cheat_option.label = "Enable Cheats";
+            s_cheat_option.description = "Master switch to enable or disable all cheats for this game without losing individual selections. Takes effect immediately.";
+            s_cheat_option.key = "__vita_cheats_master__";
+            s_cheat_option.choices = NULL;
+            s_cheat_option.choice_count = 0;
+            s_cheat_option.psx_clock = false;
+            return s_cheat_option;
+        }
+        const int cheat_idx = index - 1;
+        if (cheat_idx >= 0 && cheat_idx < cheats) {
+            s_cheat_option.category = "CHEATS";
+            s_cheat_option.label = VitaCheats_GetName(cheat_idx);
+            s_cheat_option.description = "GameShark/DuckStation cheat from ux0:data/pcsx-awo/cheats/. Takes effect immediately.";
+            s_cheat_option.key = "__vita_cheat__";
+            s_cheat_option.choices = NULL;
+            s_cheat_option.choice_count = cheat_idx;
+            s_cheat_option.psx_clock = false;
+            return s_cheat_option;
+        }
     }
     return k_selector_options[0];
 }
@@ -363,10 +380,19 @@ static bool selector_option_available(const SelectorOption &option)
         const char *renderer = VitaSettings_GetOption("vita_renderer");
         return renderer && strcmp(renderer, "neon") == 0;
     }
+    if (strcmp(option.key, "__vita_cheat__") == 0) {
+        return VitaCheats_IsMasterEnabled() != 0;
+    }
     if (strcmp(option.key, "vita_resolution_scale") == 0 ||
         strcmp(option.key, "vita_msaa") == 0) {
         const char *renderer = VitaSettings_GetOption("vita_renderer");
         return !renderer || strcmp(renderer, "high_octane") == 0;
+    }
+    if (strcmp(option.key, "vita_dynamic_resolution") == 0) {
+        const char *renderer = VitaSettings_GetOption("vita_renderer");
+        const char *scale = VitaSettings_GetOption("vita_resolution_scale");
+        return (!renderer || strcmp(renderer, "high_octane") == 0) &&
+               (!scale || strcmp(scale, "50") != 0);
     }
     if (strcmp(option.key, "vita_frame_interpolation") == 0) {
         const char *renderer = VitaSettings_GetOption("vita_renderer");
@@ -958,7 +984,8 @@ static void scan_cover_index(std::vector<CoverEntry> &covers)
     sceIoDclose(dir);
 }
 
-static std::string resolve_cover(const std::string &rom_title, const std::vector<CoverEntry> &covers)
+static std::string resolve_cover_exact(const std::string &rom_title,
+                                       const std::vector<CoverEntry> &covers)
 {
     const std::string archive_name = rom_title + ".png";
     if (g_cover_archive.contains(archive_name))
@@ -971,6 +998,15 @@ static std::string resolve_cover(const std::string &rom_title, const std::vector
     for (size_t i = 0; i < covers.size(); ++i)
         if (lower_ascii(covers[i].title) == wanted)
             return covers[i].path;
+
+    return std::string();
+}
+
+static std::string resolve_cover(const std::string &rom_title, const std::vector<CoverEntry> &covers)
+{
+    const std::string exact = resolve_cover_exact(rom_title, covers);
+    if (!exact.empty())
+        return exact;
 
     const std::string root = canonical_title_root(rom_title);
     const std::string region = region_tag(rom_title);
@@ -989,13 +1025,41 @@ static std::string resolve_cover(const std::string &rom_title, const std::vector
     return std::string();
 }
 
+static bool has_title_keyword(const std::string &lower_title, const char *keyword)
+{
+    return lower_title.find(keyword) != std::string::npos;
+}
+
 static std::string resolve_cover_hash(uint64_t title_hash, const std::string &rom_title,
                                       const std::vector<CoverEntry> &covers)
 {
     if (!title_hash)
         return std::string();
 
+    const std::string wanted_lower = lower_ascii(rom_title);
     const std::string region = region_tag(rom_title);
+    const bool want_sim = has_title_keyword(wanted_lower, "simulation");
+    const bool want_arcade = has_title_keyword(wanted_lower, "arcade");
+
+    /* When multiple discs share one title_hash (e.g. GT2 Arcade vs Simulation),
+     * prefer the matching disc mode before falling back to region/first match. */
+    if (want_sim || want_arcade) {
+        const char *mode = want_sim ? "simulation" : "arcade";
+        if (!region.empty()) {
+            for (size_t i = 0; i < covers.size(); ++i) {
+                if (covers[i].title_hash == title_hash &&
+                    region_tag(covers[i].title) == region &&
+                    has_title_keyword(lower_ascii(covers[i].title), mode))
+                    return covers[i].path;
+            }
+        }
+        for (size_t i = 0; i < covers.size(); ++i) {
+            if (covers[i].title_hash == title_hash &&
+                has_title_keyword(lower_ascii(covers[i].title), mode))
+                return covers[i].path;
+        }
+    }
+
     if (!region.empty()) {
         for (size_t i = 0; i < covers.size(); ++i)
             if (covers[i].title_hash == title_hash && region_tag(covers[i].title) == region)
@@ -1433,6 +1497,12 @@ static std::string resolve_rom_cover(RomEntry &rom, const std::vector<CoverEntry
         rom.disc_serial = serial;
     } else {
         serial = rom.disc_serial;
+    }
+    const std::string exact_cover = resolve_cover_exact(rom.title, covers);
+    if (!exact_cover.empty()) {
+        sceClibPrintf("[ROMSEL] cover exact: %s serial=%s volume=%s -> %s\n",
+            rom.title.c_str(), serial.c_str(), volume.c_str(), exact_cover.c_str());
+        return exact_cover;
     }
     const std::string metadata_cover = resolve_cover_hash(metadata_hash, rom.title, covers);
     if (!metadata_cover.empty()) {
@@ -2347,6 +2417,8 @@ static void restore_overlay_gl_state(const OverlayGLState &state)
 
 static std::string selector_option_value(const SelectorOption &option)
 {
+    if (strcmp(option.key, "__vita_cheats_master__") == 0)
+        return VitaCheats_IsMasterEnabled() ? "On" : "Off";
     if (strcmp(option.key, "__vita_cheat__") == 0)
         return VitaCheats_IsEnabled(option.choice_count) ? "On" : "Off";
 
@@ -2378,6 +2450,8 @@ static void apply_resolution_setting(void)
     else if (value && strcmp(value, "50") == 0)
         percent = 50;
     VitaCtrNativeRenderer_SetResolutionScale(percent);
+    const char *dyn = VitaSettings_GetOption("vita_dynamic_resolution");
+    VitaCtrNativeRenderer_SetDynamicResolution(dyn && strcmp(dyn, "enabled") == 0);
 }
 
 static void apply_aspect_setting(void)
@@ -2400,7 +2474,13 @@ static void adjust_selector_option(int option_index, int direction)
         return;
 
     const SelectorOption &option = selector_visible_option(option_index);
+    if (strcmp(option.key, "__vita_cheats_master__") == 0) {
+        VitaCheats_SetMasterEnabled(!VitaCheats_IsMasterEnabled());
+        return;
+    }
     if (strcmp(option.key, "__vita_cheat__") == 0) {
+        if (!VitaCheats_IsMasterEnabled())
+            return;
         VitaCheats_SetEnabled(option.choice_count, !VitaCheats_IsEnabled(option.choice_count));
         return;
     }
@@ -2463,7 +2543,8 @@ static void adjust_selector_option(int option_index, int direction)
         if (strcmp(option.key, "vita_aspect_ratio") == 0 ||
             strcmp(option.key, "vita_renderer") == 0)
             apply_aspect_setting();
-        if (strcmp(option.key, "vita_resolution_scale") == 0)
+        if (strcmp(option.key, "vita_resolution_scale") == 0 ||
+            strcmp(option.key, "vita_dynamic_resolution") == 0)
             apply_resolution_setting();
     }
 }
@@ -2597,20 +2678,34 @@ static void draw_selector_options(int selected, const char *game_title)
         ImGui::PushClipRect(ImVec2(content_x, description_y),
             ImVec2(content_x + content_w, MENU_H - 43.0f), true);
         const SelectorOption &option = selector_visible_option(selected);
-        const bool neon_only = !selector_option_available(option);
+        const bool unavailable = !selector_option_available(option);
         const bool inactive = strcmp(option.key, "vita_aspect_ratio") == 0 &&
             strcmp(VitaSettings_GetOption("vita_aspect_ratio"), "16:9_unstretched") == 0 &&
             !selector_choice_available(option, 2);
         const bool interpolation = strcmp(option.key, "vita_frame_interpolation") == 0;
+        const bool high_octane_opt = strcmp(option.key, "vita_resolution_scale") == 0 ||
+            strcmp(option.key, "vita_msaa") == 0 ||
+            strcmp(option.key, "vita_dynamic_resolution") == 0;
+        const bool cheat_opt = strcmp(option.key, "__vita_cheat__") == 0;
         const char *renderer = VitaSettings_GetOption("vita_renderer");
-        ImGui::TextWrapped("%s", neon_only && interpolation ?
-            (renderer && strcmp(renderer, "neon") == 0 ?
-                "Requires High Octane. The selected interpolation mode is saved but has no effect with NEON." :
-                "Frame interpolation is unavailable while post-processing is enabled.") :
-            (neon_only ?
-            "Only available with the ReARMed NEON renderer. The saved setting has no effect on High Octane." :
-            (inactive ? "16:9 Unstretched requires High Octane. The saved selection is preserved and 4:3 is used with Neon." :
-            option.description)));
+        const char *desc_text = option.description;
+        if (unavailable) {
+            if (cheat_opt)
+                desc_text = "Cheats are disabled globally. Turn 'Enable Cheats' On above to activate or edit individual cheats.";
+            else if (interpolation)
+                desc_text = (renderer && strcmp(renderer, "neon") == 0)
+                    ? "Requires High Octane. The selected interpolation mode is saved but has no effect with NEON."
+                    : "Frame interpolation is unavailable while post-processing is enabled.";
+            else if (high_octane_opt)
+                desc_text = (renderer && strcmp(renderer, "neon") == 0)
+                    ? "Requires High Octane. The saved setting has no effect with NEON."
+                    : "Internal Resolution is already at the 50% minimum; raise it above 50% to use Dynamic Resolution.";
+            else
+                desc_text = "Only available with the ReARMed NEON renderer. The saved setting has no effect on High Octane.";
+        } else if (inactive) {
+            desc_text = "16:9 Unstretched requires High Octane. The saved selection is preserved and 4:3 is used with Neon.";
+        }
+        ImGui::TextWrapped("%s", desc_text);
         ImGui::PopClipRect();
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();

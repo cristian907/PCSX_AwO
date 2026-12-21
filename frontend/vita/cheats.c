@@ -1,5 +1,6 @@
 #include "cheats.h"
 #include "paths.h"
+#include "settings.h"
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -303,9 +304,24 @@ void VitaCheats_LoadForGame(const char *game_path, const char *disc_serial)
 #endif
 }
 
+int VitaCheats_IsMasterEnabled(void)
+{
+    const char *v = VitaSettings_GetOption("vita_cheats_enabled");
+    return !v || strcmp(v, "disabled") != 0;
+}
+
+void VitaCheats_SetMasterEnabled(int enabled)
+{
+    if (VitaSettings_SetOption("vita_cheats_enabled", enabled ? "enabled" : "disabled"))
+        VitaSettings_Save();
+    VitaCheats_ApplyToCore();
+}
+
 void VitaCheats_ApplyToCore(void)
 {
     retro_cheat_reset();
+    if (!VitaCheats_IsMasterEnabled())
+        return;
     for (int i = 0; i < s_cheat_count; ++i) {
         retro_cheat_set((unsigned)i, s_cheats[i].enabled != 0, s_cheats[i].code);
     }
