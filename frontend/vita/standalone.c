@@ -70,6 +70,7 @@ static unsigned g_simulated_dpad[4];
 static SceTouchPanelInfo g_touch_panels[2];
 static bool g_touch_enabled[2];
 static unsigned g_touch_zones;
+static bool g_touch_menu_held;
 static unsigned g_touch_bindings[4];
 static bool g_multi_controller_supported;
 static unsigned g_connected_players;
@@ -78,7 +79,27 @@ static int g_psx_controller_device[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static bool g_exit_requested;
 static bool g_pause_requested;
 static bool g_pause_combo_down;
+static bool g_fast_forward_toggled;
+static bool g_fast_forward_held;
+static bool g_ff_combo_down;
+static bool g_qsave_combo_down;
+static bool g_qload_combo_down;
+static bool g_qsave_requested;
+static bool g_qload_requested;
+static uint32_t g_suppressed_buttons;
 static struct retro_disk_control_ext_callback g_disk_control;
+
+int VitaFastForward_IsEnabled(void)
+{
+    return (g_fast_forward_toggled || g_fast_forward_held) ? 1 : 0;
+}
+
+void VitaFastForward_SetEnabled(int enabled)
+{
+    g_fast_forward_toggled = enabled != 0;
+    if (!enabled)
+        g_fast_forward_held = false;
+}
 extern int VitaGpu_PresentNeonFrame(const void *data, int width, int height, int pitch);
 extern int NativeGpu_SetMultisampleSamples(int samples);
 extern int NativeGpu_GetMultisampleSamples(void);
@@ -479,6 +500,10 @@ static size_t audio_batch_cb(const int16_t *data, size_t frames)
     if (!g_audio_stream || !data || frames == 0)
         return frames;
 
+    if (VitaFastForward_IsEnabled() &&
+        SDL_GetAudioStreamQueued(g_audio_stream) > (int)(AUDIO_QUEUE_TARGET_FRAMES * AUDIO_FRAME_BYTES * 2u))
+        return frames;
+
     if (!SDL_PutAudioStreamData(g_audio_stream, data, (int)(frames * AUDIO_FRAME_BYTES))) {
         if (g_audio_put_errors < 8u)
             sceClibPrintf("PCSX AwO: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
@@ -507,6 +532,7 @@ static void input_poll_touch(void)
 {
     const int ports[2] = { SCE_TOUCH_PORT_FRONT, SCE_TOUCH_PORT_BACK };
     g_touch_zones = 0;
+    g_touch_menu_held = false;
     for (unsigned panel = 0; panel < 2; ++panel) {
         SceTouchData touch;
         if (!g_touch_enabled[panel] || sceTouchPeek(ports[panel], &touch, 1) <= 0 ||
@@ -519,6 +545,16 @@ static void input_poll_touch(void)
             if (report->info & SCE_TOUCH_REPORT_INFO_HIDE_UPPER_LAYER)
                 continue;
             const SceTouchPanelInfo *info = &g_touch_panels[panel];
+            if (panel == 0) {
+                const int w = info->maxAaX - info->minAaX;
+                const int h = info->maxAaY - info->minAaY;
+                if (w > 0 && h > 0 &&
+                    report->x >= info->minAaX + (w * 3) / 10 &&
+                    report->x <= info->minAaX + (w * 7) / 10 &&
+                    report->y <= info->minAaY + (h * 18) / 100) {
+                    g_touch_menu_held = true;
+                }
+            }
             g_touch_zones |= vita_touch_corner_at(report->x, report->y,
                 info->minAaX, info->maxAaX, info->minAaY, info->maxAaY, panel == 1);
         }
@@ -618,7 +654,8 @@ static void input_configure_psx_controllers(bool force)
 
 static void input_poll_cb(void)
 {
-    const uint32_t pause_mask = SCE_CTRL_SELECT | SCE_CTRL_START;
+    const uint32_t pause_mask = VitaSettings_GetMenuComboMask();
+    const bool pause_touch = VitaSettings_IsMenuComboTouch();
     const unsigned previous_connected = g_connected_players;
     input_sample_controllers();
     if (previous_connected != g_connected_players)
@@ -632,10 +669,83 @@ static void input_poll_cb(void)
     }
     input_poll_touch();
 
-    const bool combo_down = (g_pads[0].buttons & pause_mask) == pause_mask;
-    if (combo_down && !g_pause_combo_down)
-        g_pause_requested = true;
+    const uint32_t buttons = g_pads[0].buttons;
+    uint32_t suppressed = 0;
+
+    const bool combo_down = pause_touch ? g_touch_menu_held :
+        (pause_mask != 0 && (buttons & pause_mask) == pause_mask);
+    if (combo_down) {
+        if (!pause_touch)
+            suppressed |= pause_mask;
+        if (!g_pause_combo_down)
+            g_pause_requested = true;
+    }
     g_pause_combo_down = combo_down;
+
+    /* Fast-Forward hotkey */
+    const char *ff_opt = VitaSettings_GetOption("vita_fast_forward_hotkey");
+    uint32_t ff_mask = 0;
+    bool ff_hold_mode = false;
+    if (ff_opt) {
+        if (strcmp(ff_opt, "select_right") == 0)
+            ff_mask = SCE_CTRL_SELECT | SCE_CTRL_RIGHT;
+        else if (strcmp(ff_opt, "lr_right") == 0)
+            ff_mask = SCE_CTRL_L1 | SCE_CTRL_R1 | SCE_CTRL_RIGHT;
+        else if (strcmp(ff_opt, "select_r_hold") == 0) {
+            ff_mask = SCE_CTRL_SELECT | SCE_CTRL_R1;
+            ff_hold_mode = true;
+        }
+    }
+    if (ff_mask != 0) {
+        const bool ff_down = (buttons & ff_mask) == ff_mask;
+        if (ff_down)
+            suppressed |= ff_mask;
+        if (ff_hold_mode) {
+            g_fast_forward_held = ff_down;
+        } else {
+            g_fast_forward_held = false;
+            if (ff_down && !g_ff_combo_down)
+                g_fast_forward_toggled = !g_fast_forward_toggled;
+        }
+        g_ff_combo_down = ff_down;
+    } else {
+        g_fast_forward_held = false;
+        g_ff_combo_down = false;
+    }
+
+    /* Quick Save / Quick Load hotkeys */
+    const char *qs_opt = VitaSettings_GetOption("vita_quicksave_hotkeys");
+    uint32_t qsave_mask = 0, qload_mask = 0;
+    if (qs_opt) {
+        if (strcmp(qs_opt, "select_lr") == 0) {
+            qsave_mask = SCE_CTRL_SELECT | SCE_CTRL_R1;
+            qload_mask = SCE_CTRL_SELECT | SCE_CTRL_L1;
+        } else if (strcmp(qs_opt, "start_lr") == 0) {
+            qsave_mask = SCE_CTRL_START | SCE_CTRL_R1;
+            qload_mask = SCE_CTRL_START | SCE_CTRL_L1;
+        }
+    }
+    if (qsave_mask != 0) {
+        const bool qs_down = (buttons & qsave_mask) == qsave_mask;
+        const bool ql_down = (buttons & qload_mask) == qload_mask;
+        if (qs_down) {
+            suppressed |= qsave_mask;
+            if (!g_qsave_combo_down)
+                g_qsave_requested = true;
+        }
+        if (ql_down) {
+            suppressed |= qload_mask;
+            if (!g_qload_combo_down)
+                g_qload_requested = true;
+        }
+        g_qsave_combo_down = qs_down;
+        g_qload_combo_down = ql_down;
+    } else {
+        g_qsave_combo_down = false;
+        g_qload_combo_down = false;
+    }
+
+    g_suppressed_buttons = suppressed;
 }
 
 static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id)
@@ -659,11 +769,7 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
     if (device != RETRO_DEVICE_JOYPAD)
         return 0;
 
-    if (player == 0 && (pad->buttons & (SCE_CTRL_START | SCE_CTRL_SELECT)) ==
-        (SCE_CTRL_START | SCE_CTRL_SELECT)) {
-        if (id == RETRO_DEVICE_ID_JOYPAD_START || id == RETRO_DEVICE_ID_JOYPAD_SELECT)
-            return 0;
-    }
+    const uint32_t buttons = player == 0 ? (pad->buttons & ~g_suppressed_buttons) : pad->buttons;
 
     switch (id) {
     case RETRO_DEVICE_ID_JOYPAD_B:
@@ -681,30 +787,30 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
     case RETRO_DEVICE_ID_JOYPAD_L:      button = SCE_CTRL_L1; break;
     case RETRO_DEVICE_ID_JOYPAD_R:      button = SCE_CTRL_R1; break;
     case RETRO_DEVICE_ID_JOYPAD_L2:
-        return !!((pad->buttons & SCE_CTRL_L2) || (player == 0 && (g_touch_zones & g_touch_bindings[0])));
+        return !!((buttons & SCE_CTRL_L2) || (player == 0 && (g_touch_zones & g_touch_bindings[0])));
     case RETRO_DEVICE_ID_JOYPAD_R2:
-        return !!((pad->buttons & SCE_CTRL_R2) || (player == 0 && (g_touch_zones & g_touch_bindings[1])));
+        return !!((buttons & SCE_CTRL_R2) || (player == 0 && (g_touch_zones & g_touch_bindings[1])));
     case RETRO_DEVICE_ID_JOYPAD_L3:
-        return !!((pad->buttons & SCE_CTRL_L3) || (player == 0 && (g_touch_zones & g_touch_bindings[2])));
+        return !!((buttons & SCE_CTRL_L3) || (player == 0 && (g_touch_zones & g_touch_bindings[2])));
     case RETRO_DEVICE_ID_JOYPAD_R3:
-        return !!((pad->buttons & SCE_CTRL_R3) || (player == 0 && (g_touch_zones & g_touch_bindings[3])));
+        return !!((buttons & SCE_CTRL_R3) || (player == 0 && (g_touch_zones & g_touch_bindings[3])));
     case RETRO_DEVICE_ID_JOYPAD_UP:
-        return (pad->buttons & (SCE_CTRL_UP | SCE_CTRL_DOWN)) ?
-            !!(pad->buttons & SCE_CTRL_UP) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_UP);
+        return (buttons & (SCE_CTRL_UP | SCE_CTRL_DOWN)) ?
+            !!(buttons & SCE_CTRL_UP) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_UP);
     case RETRO_DEVICE_ID_JOYPAD_DOWN:
-        return (pad->buttons & (SCE_CTRL_UP | SCE_CTRL_DOWN)) ?
-            !!(pad->buttons & SCE_CTRL_DOWN) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_DOWN);
+        return (buttons & (SCE_CTRL_UP | SCE_CTRL_DOWN)) ?
+            !!(buttons & SCE_CTRL_DOWN) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_DOWN);
     case RETRO_DEVICE_ID_JOYPAD_LEFT:
-        return (pad->buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) ?
-            !!(pad->buttons & SCE_CTRL_LEFT) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_LEFT);
+        return (buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) ?
+            !!(buttons & SCE_CTRL_LEFT) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_LEFT);
     case RETRO_DEVICE_ID_JOYPAD_RIGHT:
-        return (pad->buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) ?
-            !!(pad->buttons & SCE_CTRL_RIGHT) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_RIGHT);
+        return (buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) ?
+            !!(buttons & SCE_CTRL_RIGHT) : !!(g_simulated_dpad[player] & VITA_SIM_DPAD_RIGHT);
     case RETRO_DEVICE_ID_JOYPAD_START:  button = SCE_CTRL_START; break;
     case RETRO_DEVICE_ID_JOYPAD_SELECT: button = SCE_CTRL_SELECT; break;
     default: return 0;
     }
-    return (pad->buttons & button) != 0;
+    return (buttons & button) != 0;
 }
 
 static int display_init(void)
@@ -832,14 +938,16 @@ static void wait_for_menu_input_release(void)
     const uint32_t mask =
         SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT |
         SCE_CTRL_TRIANGLE | SCE_CTRL_CIRCLE | SCE_CTRL_CROSS | SCE_CTRL_SQUARE |
-        SCE_CTRL_START | SCE_CTRL_SELECT;
+        SCE_CTRL_L1 | SCE_CTRL_R1 | SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER |
+        SCE_CTRL_START | SCE_CTRL_SELECT | VitaSettings_GetMenuComboMask();
 
     for (;;) {
         SceCtrlData pad;
         memset(&pad, 0, sizeof(pad));
         if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) < 0)
             sceCtrlPeekBufferPositive(0, &pad, 1);
-        if ((pad.buttons & mask) == 0)
+        input_poll_touch();
+        if ((pad.buttons & mask) == 0 && !g_touch_menu_held)
             break;
         sceKernelDelayThread(1000);
     }
@@ -848,6 +956,9 @@ static void wait_for_menu_input_release(void)
         input_neutral_pad(&g_pads[i]);
     g_pause_combo_down = false;
     g_pause_requested = false;
+    g_qsave_requested = false;
+    g_qload_requested = false;
+    g_suppressed_buttons = 0;
 }
 
 static bool has_ext(const char *name, const char *ext)
@@ -1061,6 +1172,11 @@ int main(int argc, char **argv)
         input_configure_psx_controllers(true);
         g_pause_requested = false;
         g_pause_combo_down = false;
+        g_fast_forward_toggled = false;
+        g_fast_forward_held = false;
+        g_qsave_requested = false;
+        g_qload_requested = false;
+        g_suppressed_buttons = 0;
         for (unsigned i = 0; i < 4; ++i)
             input_neutral_pad(&g_pads[i]);
         audio_clear();
@@ -1068,29 +1184,68 @@ int main(int argc, char **argv)
         audio_set_paused(false);
         SceUInt64 pacing_period_us = pacing_frame_interval_us();
         SceUInt64 pacing_next_us = 0;
+        bool was_fast_forward = false;
         while (!g_exit_requested && game_loaded) {
-            pacing_wait_tick(&pacing_next_us, pacing_period_us);
+            const bool ff_active = VitaFastForward_IsEnabled() != 0;
+            if (!ff_active) {
+                if (was_fast_forward) {
+                    pacing_next_us = 0;
+                    audio_clear();
+                    audio_prime();
+                }
+                pacing_wait_tick(&pacing_next_us, pacing_period_us);
+            }
+            was_fast_forward = ff_active;
             retro_run();
+
+            if (g_qsave_requested) {
+                g_qsave_requested = false;
+                const int slot = VitaSaveStates_GetSlot();
+                if (VitaSaveStates_Save(game_path, slot) == 0) {
+                    VitaPauseMenu_CaptureStateThumbnail(game_path, slot);
+                    sceClibPrintf("PCSX AwO: quick-saved slot %d\n", slot);
+                }
+                pacing_next_us = 0;
+            }
+            if (g_qload_requested) {
+                g_qload_requested = false;
+                const int slot = VitaSaveStates_GetSlot();
+                if (VitaSaveStates_Load(game_path, slot) == 0) {
+                    sceClibPrintf("PCSX AwO: quick-loaded slot %d\n", slot);
+                    input_sample_controllers();
+                    input_configure_psx_controllers(true);
+                    audio_clear();
+                    audio_prime();
+                }
+                pacing_next_us = 0;
+            }
+
             if (!g_pause_requested)
                 continue;
 
             g_pause_requested = false;
             audio_set_paused(true);
             int reopen_section = VITA_PAUSE_MAIN;
+            char pause_status[96] = "";
             for (;;) {
                 VitaDiscInfo discs;
                 read_disc_info(&discs);
                 unsigned disc_selection = discs.current;
-                ret = VitaPauseMenu_Run(game_path, reopen_section, &discs, &disc_selection);
+                ret = VitaPauseMenu_Run(game_path, reopen_section, &discs, &disc_selection, pause_status);
                 reopen_section = VITA_PAUSE_MAIN;
+                pause_status[0] = '\0';
                 wait_for_menu_input_release();
 
                 if (ret == VITA_PAUSE_SAVE_STATE) {
                     const int slot = VitaSaveStates_GetSlot();
-                    if (VitaSaveStates_Save(game_path, slot) == 0)
+                    if (VitaSaveStates_Save(game_path, slot) == 0) {
+                        VitaPauseMenu_CaptureStateThumbnail(game_path, slot);
+                        snprintf(pause_status, sizeof(pause_status), "Saved to Slot %d", slot);
                         sceClibPrintf("PCSX AwO: saved state slot %d\n", slot);
-                    else
+                    } else {
+                        snprintf(pause_status, sizeof(pause_status), "Failed to save Slot %d", slot);
                         sceClibPrintf("PCSX AwO: failed to save state slot %d\n", slot);
+                    }
                     reopen_section = VITA_PAUSE_STATES;
                     continue;
                 }
@@ -1106,6 +1261,7 @@ int main(int argc, char **argv)
                         ret = VITA_PAUSE_RESUME;
                         break;
                     }
+                    snprintf(pause_status, sizeof(pause_status), "Failed to load Slot %d", slot);
                     sceClibPrintf("PCSX AwO: failed to load state slot %d\n", slot);
                     reopen_section = VITA_PAUSE_STATES;
                     continue;
@@ -1113,6 +1269,7 @@ int main(int argc, char **argv)
 
                 if (ret == VITA_PAUSE_CHANGE_DISC) {
                     if (change_disc(disc_selection)) {
+                        VitaRomSelector_SaveLastDisc(game_path, disc_selection);
                         audio_clear();
                         audio_prime();
                         ret = VITA_PAUSE_RESUME;
@@ -1167,6 +1324,11 @@ int main(int argc, char **argv)
                 input_configure_psx_controllers(true);
                 g_pause_requested = false;
                 g_pause_combo_down = false;
+                g_fast_forward_toggled = false;
+                g_fast_forward_held = false;
+                g_qsave_requested = false;
+                g_qload_requested = false;
+                g_suppressed_buttons = 0;
                 for (unsigned i = 0; i < 4; ++i)
                     input_neutral_pad(&g_pads[i]);
                 audio_set_paused(false);

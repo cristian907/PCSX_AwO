@@ -8,6 +8,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/sysmem.h>
+#include <png.h>
 
 #include "paths.h"
 
@@ -70,6 +71,93 @@ static void make_state_path(const char *game_path, int slot, char *out, size_t o
     char key[128];
     make_game_key(game_path, key, sizeof(key));
     snprintf(out, out_size, STATE_DIR "/%s.slot%d.state", key, slot);
+}
+
+void VitaSaveStates_GetThumbnailPath(const char *game_path, int slot, char *out, size_t out_size)
+{
+    char key[128];
+    if (!out || out_size == 0)
+        return;
+    make_game_key(game_path, key, sizeof(key));
+    snprintf(out, out_size, STATE_DIR "/%s.slot%d.png", key, slot);
+}
+
+void VitaSaveStates_GetInfo(const char *game_path, int slot, VitaSaveStateInfo *out)
+{
+    char path[256];
+    SceIoStat stat;
+    SceIoStat thumb_stat;
+
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    VitaSaveStates_GetThumbnailPath(game_path, slot, out->thumb_path, sizeof(out->thumb_path));
+
+    make_state_path(game_path, slot, path, sizeof(path));
+    memset(&stat, 0, sizeof(stat));
+    if (sceIoGetstat(path, &stat) < 0 || stat.st_size < (SceOff)sizeof(VitaStateHeader))
+        return;
+
+    out->exists = true;
+    out->size_bytes = (uint64_t)stat.st_size;
+    if (stat.st_mtime.year >= 1970 && stat.st_mtime.month >= 1 && stat.st_mtime.month <= 12 &&
+        stat.st_mtime.day >= 1 && stat.st_mtime.day <= 31) {
+        out->year = stat.st_mtime.year;
+        out->month = stat.st_mtime.month;
+        out->day = stat.st_mtime.day;
+        out->hour = stat.st_mtime.hour;
+        out->minute = stat.st_mtime.minute;
+        out->second = stat.st_mtime.second;
+    }
+
+    memset(&thumb_stat, 0, sizeof(thumb_stat));
+    if (sceIoGetstat(out->thumb_path, &thumb_stat) >= 0 && thumb_stat.st_size > 0)
+        out->has_thumbnail = true;
+}
+
+int VitaSaveStates_SaveThumbnailRGB(const char *game_path, int slot,
+    const uint8_t *rgb, int width, int height)
+{
+    char path[264];
+    char tmp_path[272];
+    png_image image;
+
+    if (!rgb || width <= 0 || height <= 0)
+        return -1;
+
+    sceIoMkdir(STATE_DIR, 0777);
+    VitaSaveStates_GetThumbnailPath(game_path, slot, path, sizeof(path));
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+
+    memset(&image, 0, sizeof(image));
+    image.version = PNG_IMAGE_VERSION;
+    image.width = (png_uint_32)width;
+    image.height = (png_uint_32)height;
+    image.format = PNG_FORMAT_RGB;
+
+    if (!png_image_write_to_file(&image, tmp_path, 0, rgb, width * 3, NULL)) {
+        png_image_free(&image);
+        sceIoRemove(tmp_path);
+        return -1;
+    }
+    png_image_free(&image);
+    sceIoRemove(path);
+    if (sceIoRename(tmp_path, path) < 0) {
+        sceIoRemove(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+int VitaSaveStates_Delete(const char *game_path, int slot)
+{
+    char path[256];
+    char thumb_path[264];
+
+    make_state_path(game_path, slot, path, sizeof(path));
+    VitaSaveStates_GetThumbnailPath(game_path, slot, thumb_path, sizeof(thumb_path));
+    sceIoRemove(thumb_path);
+    return sceIoRemove(path) >= 0 ? 0 : -1;
 }
 
 static int write_all(int fd, const void *data, size_t size)

@@ -50,6 +50,8 @@ static int s_context_ready;
 static int s_frame_started;
 static uint16_t *s_guest_vram;
 
+#define VITA_RGB24_REGION_SLOTS 4
+
 typedef struct VitaCtrRgb24UploadRegion {
     int valid;
     int consumed;
@@ -59,7 +61,7 @@ typedef struct VitaCtrRgb24UploadRegion {
     int y1;
 } VitaCtrRgb24UploadRegion;
 
-static VitaCtrRgb24UploadRegion s_rgb24_upload_regions[2];
+static VitaCtrRgb24UploadRegion s_rgb24_upload_regions[VITA_RGB24_REGION_SLOTS];
 
 void Platform_Log(const char *fmt, ...);
 
@@ -70,7 +72,7 @@ extern void VitaCtrNativeRenderer_SetAspectMode(int mode);
 extern void VitaCtrNativeRenderer_SetResolutionScale(int percent);
 extern void VitaCtrNativeRenderer_SetDynamicResolution(int enabled);
 extern const char *VitaSettings_GetOption(const char *key);
-extern void VitaCtrNativeRenderer_CopyGuestVRAM(const u16 *src, int x, int y, int w, int h);
+extern int VitaCtrNativeRenderer_CopyGuestVRAM(const u16 *src, int x, int y, int w, int h);
 extern void VitaCtrNativeRenderer_MoveVRAM(int sx, int sy, int dx, int dy, int w, int h, int setMsb);
 extern void VitaCtrNativeRenderer_MarkMainCpuVRAM(int x, int y, int w, int h);
 extern void VitaCtrNativeRenderer_ApplyMainCpuVRAM(void);
@@ -263,14 +265,43 @@ static void backend_read(void *arg)
     NativeRenderer_ReadVRAM(task->pixels, task->x, task->y, task->w, task->h);
 }
 
-static void backend_copy_guest(void *arg)
+#define VITA_PENDING_GUEST_COPY_CAP 256
+typedef struct VitaPendingGuestCopy {
+    int16_t x, y, w, h;
+    uint8_t is_rgb24;
+} VitaPendingGuestCopy;
+
+typedef struct VitaCtrGuestCopyBatch {
+    const VitaPendingGuestCopy *items;
+    int count;
+} VitaCtrGuestCopyBatch;
+
+static VitaPendingGuestCopy s_pending_guest_copies[VITA_PENDING_GUEST_COPY_CAP];
+static int s_pending_guest_copy_count = 0;
+
+static void backend_copy_guest_batch(void *arg)
 {
-    VitaCtrVramTask *task = (VitaCtrVramTask *)arg;
+    const VitaCtrGuestCopyBatch *batch = (const VitaCtrGuestCopyBatch *)arg;
+    const int disp_rgb24 = NativeGpu_GetRenderDispEnv()->isrgb24;
     NativeRenderer_EndScene();
-    VitaCtrNativeRenderer_CopyGuestVRAM(s_guest_vram,
-        task->x, task->y, task->w, task->h);
-    if (!NativeGpu_GetRenderDispEnv()->isrgb24)
-        VitaCtrNativeRenderer_MarkMainCpuVRAM(task->x, task->y, task->w, task->h);
+    for (int i = 0; i < batch->count; ++i) {
+        const VitaPendingGuestCopy *it = &batch->items[i];
+        if (VitaCtrNativeRenderer_CopyGuestVRAM(s_guest_vram,
+                it->x, it->y, it->w, it->h) &&
+            !it->is_rgb24 && !disp_rgb24)
+            VitaCtrNativeRenderer_MarkMainCpuVRAM(it->x, it->y, it->w, it->h);
+    }
+}
+
+static void flush_pending_guest_copies(void)
+{
+    if (s_pending_guest_copy_count <= 0)
+        return;
+    VitaCtrGuestCopyBatch batch;
+    batch.items = s_pending_guest_copies;
+    batch.count = s_pending_guest_copy_count;
+    s_pending_guest_copy_count = 0;
+    NativeGpu_RunBackendTaskSync(backend_copy_guest_batch, &batch);
 }
 
 static void backend_move_vram(void *arg)
@@ -293,6 +324,7 @@ static void backend_read_guest(void *arg)
 
 static void vram_task_sync(NativeGpuBackendTaskFn callback, VitaCtrVramTask *task)
 {
+    flush_pending_guest_copies();
     if (NativeGpu_HasPendingSplits()) {
         NativeGpu_ForceSynchronousFrame();
         NativeGpu_FlushFrontendSplitsSync();
@@ -400,6 +432,9 @@ static void submit_gp0_packet(const uint32_t *words, int count)
     const uint32_t w0 = words[0];
     if (w0 == 0)
         return;
+
+    if (s_pending_guest_copy_count > 0)
+        flush_pending_guest_copies();
 
     const unsigned command = w0 >> 24;
 
@@ -676,6 +711,7 @@ void renderer_finish(void)
     if (!s_context_ready)
         return;
 
+    s_pending_guest_copy_count = 0;
     NativeGpu_SyncBackend();
     NativeGpu_RunBackendTaskSync(backend_renderer_shutdown, NULL);
     NativeGpu_ShutdownBackend();
@@ -704,20 +740,57 @@ void renderer_update_caches(int x, int y, int w, int h, int state_changed)
         neon_renderer_update_caches(x, y, w, h, state_changed);
         return;
     }
-    VitaCtrVramTask task;
     (void)state_changed;
     if (!s_context_ready || !s_guest_vram || w <= 0 || h <= 0)
         return;
 
     if (gpu.status & PSX_GPU_STATUS_RGB24) {
-        const int page = (y >= 256) ? 1 : 0;
-        VitaCtrRgb24UploadRegion *region = &s_rgb24_upload_regions[page];
         const int x1 = x + w;
         const int y1 = y + h;
+        const int max_w = ((gpu.screen.hres > 0 ? gpu.screen.hres : 320) * 3 + 1) / 2;
+        const int max_h = gpu.screen.vres > 0 ? gpu.screen.vres : 240;
+        int match = -1;
 
-        if (region->consumed) {
-            memset(region, 0, sizeof(*region));
+        for (int i = 0; i < VITA_RGB24_REGION_SLOTS; ++i) {
+            VitaCtrRgb24UploadRegion *r = &s_rgb24_upload_regions[i];
+            if (!r->valid || r->consumed)
+                continue;
+            if (x <= r->x1 && x1 >= r->x0 && y <= r->y1 && y1 >= r->y0) {
+                const int nx0 = x < r->x0 ? x : r->x0;
+                const int ny0 = y < r->y0 ? y : r->y0;
+                const int nx1 = x1 > r->x1 ? x1 : r->x1;
+                const int ny1 = y1 > r->y1 ? y1 : r->y1;
+                if (nx1 - nx0 <= max_w && ny1 - ny0 <= max_h) {
+                    match = i;
+                    break;
+                }
+            }
         }
+        if (match < 0) {
+            for (int i = 0; i < VITA_RGB24_REGION_SLOTS; ++i) {
+                VitaCtrRgb24UploadRegion *r = &s_rgb24_upload_regions[i];
+                if (r->valid && r->consumed && x >= r->x0 && x1 <= r->x1 && y >= r->y0 && y1 <= r->y1) {
+                    match = i;
+                    memset(r, 0, sizeof(*r));
+                    break;
+                }
+            }
+        }
+        if (match < 0) {
+            for (int i = 0; i < VITA_RGB24_REGION_SLOTS; ++i) {
+                if (!s_rgb24_upload_regions[i].valid || s_rgb24_upload_regions[i].consumed) {
+                    match = i;
+                    memset(&s_rgb24_upload_regions[i], 0, sizeof(s_rgb24_upload_regions[i]));
+                    break;
+                }
+            }
+        }
+        if (match < 0) {
+            match = 0;
+            memset(&s_rgb24_upload_regions[0], 0, sizeof(s_rgb24_upload_regions[0]));
+        }
+
+        VitaCtrRgb24UploadRegion *region = &s_rgb24_upload_regions[match];
         if (!region->valid) {
             region->valid = 1;
             region->x0 = x;
@@ -733,12 +806,32 @@ void renderer_update_caches(int x, int y, int w, int h, int state_changed)
         }
     }
 
-    memset(&task, 0, sizeof(task));
-    task.x = x;
-    task.y = y;
-    task.w = w;
-    task.h = h;
-    vram_task_sync(backend_copy_guest, &task);
+    if (NativeGpu_HasPendingSplits()) {
+        flush_pending_guest_copies();
+        NativeGpu_ForceSynchronousFrame();
+        NativeGpu_FlushFrontendSplitsSync();
+    }
+
+    const uint8_t is_rgb24 = (gpu.status & PSX_GPU_STATUS_RGB24) ? 1 : 0;
+    if (s_pending_guest_copy_count > 0) {
+        VitaPendingGuestCopy *prev = &s_pending_guest_copies[s_pending_guest_copy_count - 1];
+        if (prev->is_rgb24 == is_rgb24 && prev->x == x && prev->w == w &&
+            y >= prev->y && y <= prev->y + prev->h) {
+            const int end_y = y + h > prev->y + prev->h ? y + h : prev->y + prev->h;
+            prev->h = (int16_t)(end_y - prev->y);
+            return;
+        }
+    }
+    if (s_pending_guest_copy_count >= VITA_PENDING_GUEST_COPY_CAP)
+        flush_pending_guest_copies();
+    {
+        VitaPendingGuestCopy *slot = &s_pending_guest_copies[s_pending_guest_copy_count++];
+        slot->x = (int16_t)x;
+        slot->y = (int16_t)y;
+        slot->w = (int16_t)w;
+        slot->h = (int16_t)h;
+        slot->is_rgb24 = is_rgb24;
+    }
 }
 
 void renderer_flush_queues(void)
@@ -756,6 +849,7 @@ void renderer_barrier(void)
     }
     if (!s_context_ready)
         return;
+    flush_pending_guest_copies();
     if (NativeGpu_HasPendingSplits()) {
         NativeGpu_ForceSynchronousFrame();
         NativeGpu_FlushFrontendSplitsSync();
@@ -857,6 +951,8 @@ int renderer_present_frame(struct psx_gpu *psx_gpu, int src_x, int src_y, int sr
     if (!s_context_ready)
         return 0;
 
+    flush_pending_guest_copies();
+
     display_width = psx_gpu->screen.hres > 0 ? psx_gpu->screen.hres : w;
     display_height = psx_gpu->state.screen_centering_type == C_BORDERLESS ? h :
         (psx_gpu->screen.vres > 0 ? psx_gpu->screen.vres : h);
@@ -866,10 +962,13 @@ int renderer_present_frame(struct psx_gpu *psx_gpu, int src_x, int src_y, int sr
     if (rgb24) {
         const int source_byte_x = src_byte_offset & 2047;
         const int source_y = (src_byte_offset >> 11) & 511;
-        const int page = source_y >= 256 ? 1 : 0;
-        VitaCtrRgb24UploadRegion *region = &s_rgb24_upload_regions[page];
+        int best = -1;
+        int best_area = 0;
 
-        if (region->valid) {
+        for (int i = 0; i < VITA_RGB24_REGION_SLOTS; ++i) {
+            VitaCtrRgb24UploadRegion *region = &s_rgb24_upload_regions[i];
+            if (!region->valid)
+                continue;
             const int region_byte_x0 = region->x0 * 2;
             const int region_byte_x1 = region->x1 * 2;
             const int byte_x = region_byte_x0 - source_byte_x;
@@ -882,16 +981,34 @@ int renderer_present_frame(struct psx_gpu *psx_gpu, int src_x, int src_y, int sr
             if (byte_x >= 0 && byte_w > 0 &&
                 (byte_x % 3) == 0 && (byte_w % 3) == 0 &&
                 active_x >= 0 && active_y >= 0 &&
+                active_w >= (display_width * 3) / 4 &&
                 active_x + active_w <= display_width &&
                 active_y + active_h <= display_height) {
-                x += active_x;
-                y += active_y;
-                w = active_w;
-                h = active_h;
-                src_byte_offset = (src_byte_offset +
-                    active_y * 2048 + active_x * 3) & 0xfffff;
-                region->consumed = 1;
+                const int area = active_w * active_h;
+                if (area > best_area) {
+                    best_area = area;
+                    best = i;
+                }
             }
+        }
+
+        if (best >= 0) {
+            VitaCtrRgb24UploadRegion *region = &s_rgb24_upload_regions[best];
+            const int region_byte_x0 = region->x0 * 2;
+            const int region_byte_x1 = region->x1 * 2;
+            const int byte_x = region_byte_x0 - source_byte_x;
+            const int byte_w = region_byte_x1 - region_byte_x0;
+            const int active_x = byte_x / 3;
+            const int active_w = byte_w / 3;
+            const int active_y = region->y0 - source_y;
+            const int active_h = region->y1 - region->y0;
+            x += active_x;
+            y += active_y;
+            w = active_w;
+            h = active_h;
+            src_byte_offset = (src_byte_offset +
+                active_y * 2048 + active_x * 3) & 0xfffff;
+            region->consumed = 1;
         }
     }
     else {
@@ -916,6 +1033,8 @@ void renderer_present_blank(void)
 {
     if (!s_context_ready)
         return;
+
+    flush_pending_guest_copies();
 
     if (!s_frame_started) {
         NativeGpu_BeginFrontendFrame();

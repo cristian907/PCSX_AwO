@@ -17,6 +17,7 @@ typedef struct VitaBootDisc {
 int VitaRomSelector_Run(char *out_path, size_t out_size, VitaBootDisc *boot_disc);
 int VitaRomSelector_GetMsaaSamples(const char *game_path);
 void VitaRomSelector_GetDiscSerial(const char *game_path, char *out, size_t out_size);
+void VitaRomSelector_SaveLastDisc(const char *game_path, unsigned disc_index);
 
 #define VITA_MAX_DISCS 8
 #define VITA_DISC_LABEL_SIZE 128
@@ -43,7 +44,11 @@ enum VitaPauseMenuResult {
 };
 
 int VitaPauseMenu_Run(const char *game_path, int start_section,
-    const VitaDiscInfo *discs, unsigned *disc_selection);
+    const VitaDiscInfo *discs, unsigned *disc_selection,
+    const char *status_message);
+void VitaPauseMenu_CaptureStateThumbnail(const char *game_path, int slot);
+int VitaFastForward_IsEnabled(void);
+void VitaFastForward_SetEnabled(int enabled);
 
 #ifdef __cplusplus
 }

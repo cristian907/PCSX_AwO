@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,7 +21,16 @@ int VitaSettings_PrepareGameMemoryCard(const char *game_path, unsigned slot,
     char *out, size_t out_size);
 const char *VitaSettings_GetOption(const char *key);
 int VitaSettings_SetOption(const char *key, const char *value);
+bool VitaSettings_IsOptionOverridden(const char *key);
 int VitaSettings_Save(void);
+void VitaSettings_ResetCurrentGame(void);
+const char *VitaSettings_GetGlobalOption(const char *key);
+int VitaSettings_SetGlobalOption(const char *key, const char *value);
+int VitaSettings_SaveGlobal(void);
+void VitaSettings_ResetGlobal(void);
+uint32_t VitaSettings_GetMenuComboMask(void);
+bool VitaSettings_IsMenuComboTouch(void);
+const char *VitaSettings_GetMenuComboLabel(void);
 bool VitaSettings_ConsumeDirty(void);
 unsigned VitaSettings_GetRevision(void);
 

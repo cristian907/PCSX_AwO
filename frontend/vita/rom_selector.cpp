@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -19,6 +20,9 @@
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/power.h>
+#include <psp2/rtc.h>
+#include <psp2/touch.h>
 #include <vitaGL.h>
 
 #include <imgui.h>
@@ -55,6 +59,8 @@ extern "C" void VitaCtrNativeRenderer_SetAspectMode(int mode);
 extern "C" void VitaCtrNativeRenderer_SetResolutionScale(int percent);
 extern "C" void VitaCtrNativeRenderer_SetDynamicResolution(int enabled);
 extern "C" void NativeRenderer_SwapWindow(void);
+extern "C" int VitaChd_ReadDiscMetadata(const char *path, char *serial_out, size_t serial_size,
+                                        char *volume_out, size_t volume_size);
 
 struct RomEntry {
     std::string path;
@@ -63,6 +69,8 @@ struct RomEntry {
     std::string cover_path;
     std::string disc_serial;
     std::vector<std::string> disc_members;
+    std::vector<std::string> disc_cover_paths;
+    std::vector<std::string> disc_serials;
     uint64_t game_hash;
     unsigned pbp_disc_count;
     bool encrypted_pbp;
@@ -139,7 +147,13 @@ struct PauseMenuTask {
     const VitaDiscInfo *discs;
     int start_section;
     unsigned disc_selection;
+    const char *status_message;
     int result;
+};
+
+struct ThumbnailCaptureTask {
+    const char *game_path;
+    int slot;
 };
 
 struct OptionChoice {
@@ -224,6 +238,26 @@ static const OptionChoice k_multitap_choices[] = {
     { "port 2", "Port 2 (P2-P4)" },
     { "ports 1 and 2", "Both (2+2)" }
 };
+static const OptionChoice k_menu_combo_choices[] = {
+    { "start_select", "Start + Select" },
+    { "select_down", "Select + Down" },
+    { "l_select", "L + Select" },
+    { "r_select", "R + Select" },
+    { "lr_start_select", "L + R + Start + Select" },
+    { "lr_down", "L + R + Down" },
+    { "touch_top", "Front Touch (Top Center)" }
+};
+static const OptionChoice k_fast_forward_hotkey_choices[] = {
+    { "off", "Off" },
+    { "select_right", "Select + Right (Toggle)" },
+    { "lr_right", "L + R + Right (Toggle)" },
+    { "select_r_hold", "Select + R (Hold)" }
+};
+static const OptionChoice k_quicksave_hotkey_choices[] = {
+    { "disabled", "Off" },
+    { "select_lr", "Select + R (Save) / L (Load)" },
+    { "start_lr", "Start + R (Save) / L (Load)" }
+};
 static const OptionChoice k_resolution_scale_choices[] = {
     { "100", "Native (544p)" }, { "75", "75% (408p)" },
     { "67", "67% (360p)" }, { "50", "50% (272p)" }
@@ -257,6 +291,7 @@ static const SelectorOption k_selector_options[] = {
     { "SYSTEM", "PSX CPU Clock", "Changes the emulated PlayStation CPU clock. Leave on Auto unless a game needs different CPU timing.", "pcsx_rearmed_psxclock", NULL, 0, true },
     { "SYSTEM", "Turbo CD", "Accelerates the emulated CD-ROM timing to reduce loading times. Some games rely on original drive timing and may misbehave, so disable it if a title has loading or streaming problems.", "pcsx_rearmed_cd_turbo", k_toggle_choices, 2, false },
     { "SYSTEM", "CD Read-Ahead", "Caches upcoming sectors on a background thread. This reduces storage stalls without changing PlayStation CD-ROM timing.", "pcsx_rearmed_cd_readahead", k_cd_readahead_choices, 6, false },
+    { "SYSTEM", "Reset Game Options", "Restores all settings for this game back to default values. Press Cross twice to confirm.", "__vita_reset_options__", NULL, 0, false },
     { "VIDEO", "Aspect Ratio", "4:3 is the original output. 16:9 Stretched fills the screen by stretching 4:3. 16:9 Unstretched is exclusive to High Octane and uses an experimental widescreen projection that may show culling or background artifacts.", "vita_aspect_ratio", k_aspect_choices, 3, false },
     { "VIDEO", "Renderer", "ReARMed is the original NEON software rasterizer; High Octane uses the Vita GPU through vitaGL. Applied when starting or restarting a game.", "vita_renderer", k_renderer_choices, 2, false },
     { "VIDEO", "Internal Resolution", "High Octane only: scales the internal 3D render target. Lowering to 75%, 67% or 50% greatly improves GPU fillrate in heavy smoke/transparency scenes. Takes effect immediately.", "vita_resolution_scale", k_resolution_scale_choices, 4, false },
@@ -287,6 +322,9 @@ static const SelectorOption k_selector_options[] = {
     { "INPUT", "R3 Touch", "Touch corner mapped to R3.", "vita_touch_r3", k_touch_corner_choices, 9, false },
     { "INPUT", "Multitap", "PS TV: Off uses ports 1 and 2 normally. Port 1 puts players 1-4 on the first Multitap; Port 2 puts player 1 on port 1 and players 2-4 on the second. Both splits players 1-2 and 3-4 between the two Multitaps. Requires game support.", "pcsx_rearmed_multitap", k_multitap_choices, 4, false },
     { "INPUT", "Swap Cross / Circle", "Exchange Cross (X) and Circle (O) in PS1 games. Emulator menu controls are unchanged. Takes effect immediately.", "vita_swap_cross_circle", k_toggle_choices, 2, false },
+    { "INPUT", "Menu Combo", "Button combination (or top-center front touch) used to open and close the in-game pause menu. Takes effect immediately.", "vita_menu_combo", k_menu_combo_choices, 7, false },
+    { "INPUT", "Fast Forward Hotkey", "Optional in-game shortcut to toggle or hold Fast Forward. You can also toggle Fast Forward directly inside the Pause Menu.", "vita_fast_forward_hotkey", k_fast_forward_hotkey_choices, 4, false },
+    { "INPUT", "Quick Save / Load", "Optional in-game shortcuts to save or load the currently selected state slot without opening the Pause Menu.", "vita_quicksave_hotkeys", k_quicksave_hotkey_choices, 3, false },
     { "AUDIO", "Reverb", "Enables PlayStation SPU reverb effects.", "pcsx_rearmed_spu_reverb", k_toggle_choices, 2, false },
     { "AUDIO", "Interpolation", "Selects the SPU sample interpolation method. Higher-quality modes can slightly increase CPU cost.", "pcsx_rearmed_spu_interpolation", k_interp_choices, 4, false },
     { "AUDIO", "CD Audio", "Enables CD-DA audio tracks used by games that stream music directly from the disc.", "pcsx_rearmed_nocdaudio", k_toggle_choices, 2, false },
@@ -301,7 +339,12 @@ static const VitaPostFXParameter *selector_postfx_parameter(const char *key)
     return NULL;
 }
 
-static bool selector_option_visible(const SelectorOption &option)
+static const char *active_option_get(const char *key, bool global_mode)
+{
+    return global_mode ? VitaSettings_GetGlobalOption(key) : VitaSettings_GetOption(key);
+}
+
+static bool selector_option_visible(const SelectorOption &option, bool global_mode)
 {
     if (strcmp(option.key, "pcsx_rearmed_multitap") == 0 ||
         strcmp(option.key, "vita_controller_p2") == 0 ||
@@ -314,70 +357,98 @@ static bool selector_option_visible(const SelectorOption &option)
     const VitaPostFXParameter *parameter = selector_postfx_parameter(option.key);
     if (!parameter)
         return true;
-    const char *active = VitaSettings_GetOption("vita_postfx");
+    const char *active = active_option_get("vita_postfx", global_mode);
     return active && strcmp(parameter->effect, active) == 0;
 }
 
-static int selector_option_count(void)
+static int selector_option_count(bool global_mode)
 {
     int count = 0;
     for (size_t i = 0; i < sizeof(k_selector_options) / sizeof(k_selector_options[0]); ++i)
-        if (selector_option_visible(k_selector_options[i]))
+        if (selector_option_visible(k_selector_options[i], global_mode))
             ++count;
+    if (global_mode)
+        return count;
     const int cheats = VitaCheats_Count();
     return count + (cheats > 0 ? cheats + 1 : 0);
 }
 
-static const SelectorOption &selector_visible_option(int index)
+static const SelectorOption &selector_visible_option(int index, bool global_mode)
 {
     static SelectorOption s_cheat_option;
+    static SelectorOption s_reset_option;
     for (size_t i = 0; i < sizeof(k_selector_options) / sizeof(k_selector_options[0]); ++i) {
-        if (!selector_option_visible(k_selector_options[i]))
+        if (!selector_option_visible(k_selector_options[i], global_mode))
             continue;
-        if (index-- == 0)
+        if (index-- == 0) {
+            if (strcmp(k_selector_options[i].key, "__vita_reset_options__") == 0) {
+                s_reset_option = k_selector_options[i];
+                if (global_mode) {
+                    s_reset_option.label = "Reset Global Options";
+                    s_reset_option.description = "Restores all Global Settings back to factory defaults. Games without per-game overrides will inherit defaults. Press Cross twice to confirm.";
+                } else {
+                    s_reset_option.label = "Reset Game Options";
+                    s_reset_option.description = "Clears all per-game overrides for this title so it inherits Global Settings. Press Cross twice to confirm.";
+                }
+                return s_reset_option;
+            }
             return k_selector_options[i];
-    }
-    const int cheats = VitaCheats_Count();
-    if (cheats > 0) {
-        if (index == 0) {
-            s_cheat_option.category = "CHEATS";
-            s_cheat_option.label = "Enable Cheats";
-            s_cheat_option.description = "Master switch to enable or disable all cheats for this game without losing individual selections. Takes effect immediately.";
-            s_cheat_option.key = "__vita_cheats_master__";
-            s_cheat_option.choices = NULL;
-            s_cheat_option.choice_count = 0;
-            s_cheat_option.psx_clock = false;
-            return s_cheat_option;
         }
-        const int cheat_idx = index - 1;
-        if (cheat_idx >= 0 && cheat_idx < cheats) {
-            s_cheat_option.category = "CHEATS";
-            s_cheat_option.label = VitaCheats_GetName(cheat_idx);
-            s_cheat_option.description = "GameShark/DuckStation cheat from ux0:data/pcsx-awo/cheats/. Takes effect immediately.";
-            s_cheat_option.key = "__vita_cheat__";
-            s_cheat_option.choices = NULL;
-            s_cheat_option.choice_count = cheat_idx;
-            s_cheat_option.psx_clock = false;
-            return s_cheat_option;
+    }
+    if (!global_mode) {
+        const int cheats = VitaCheats_Count();
+        if (cheats > 0) {
+            if (index == 0) {
+                s_cheat_option.category = "CHEATS";
+                s_cheat_option.label = "Enable Cheats";
+                s_cheat_option.description = "Master switch to enable or disable all cheats for this game without losing individual selections. Takes effect immediately.";
+                s_cheat_option.key = "__vita_cheats_master__";
+                s_cheat_option.choices = NULL;
+                s_cheat_option.choice_count = 0;
+                s_cheat_option.psx_clock = false;
+                return s_cheat_option;
+            }
+            const int cheat_idx = index - 1;
+            if (cheat_idx >= 0 && cheat_idx < cheats) {
+                s_cheat_option.category = "CHEATS";
+                s_cheat_option.label = VitaCheats_GetName(cheat_idx);
+                s_cheat_option.description = "GameShark/DuckStation cheat from ux0:data/pcsx-awo/cheats/. Takes effect immediately.";
+                s_cheat_option.key = "__vita_cheat__";
+                s_cheat_option.choices = NULL;
+                s_cheat_option.choice_count = cheat_idx;
+                s_cheat_option.psx_clock = false;
+                return s_cheat_option;
+            }
         }
     }
     return k_selector_options[0];
 }
 
-static bool selector_choice_available(const SelectorOption &option, int index)
+static int find_option_index_by_key(const char *key, bool global_mode)
+{
+    if (!key || !key[0])
+        return 0;
+    const int count = selector_option_count(global_mode);
+    for (int i = 0; i < count; ++i)
+        if (strcmp(selector_visible_option(i, global_mode).key, key) == 0)
+            return i;
+    return 0;
+}
+
+static bool selector_choice_available(const SelectorOption &option, int index, bool global_mode)
 {
     if (strcmp(option.key, "vita_aspect_ratio") == 0 &&
         strcmp(option.choices[index].value, "16:9_unstretched") == 0) {
-        const char *renderer = VitaSettings_GetOption("vita_renderer");
+        const char *renderer = active_option_get("vita_renderer", global_mode);
         return !renderer || strcmp(renderer, "neon") != 0;
     }
     return true;
 }
 
-static bool selector_option_available(const SelectorOption &option)
+static bool selector_option_available(const SelectorOption &option, bool global_mode)
 {
     if (strcmp(option.key, "pcsx_rearmed_neon_enhancement_enable") == 0) {
-        const char *renderer = VitaSettings_GetOption("vita_renderer");
+        const char *renderer = active_option_get("vita_renderer", global_mode);
         return renderer && strcmp(renderer, "neon") == 0;
     }
     if (strcmp(option.key, "__vita_cheat__") == 0) {
@@ -385,18 +456,18 @@ static bool selector_option_available(const SelectorOption &option)
     }
     if (strcmp(option.key, "vita_resolution_scale") == 0 ||
         strcmp(option.key, "vita_msaa") == 0) {
-        const char *renderer = VitaSettings_GetOption("vita_renderer");
+        const char *renderer = active_option_get("vita_renderer", global_mode);
         return !renderer || strcmp(renderer, "high_octane") == 0;
     }
     if (strcmp(option.key, "vita_dynamic_resolution") == 0) {
-        const char *renderer = VitaSettings_GetOption("vita_renderer");
-        const char *scale = VitaSettings_GetOption("vita_resolution_scale");
+        const char *renderer = active_option_get("vita_renderer", global_mode);
+        const char *scale = active_option_get("vita_resolution_scale", global_mode);
         return (!renderer || strcmp(renderer, "high_octane") == 0) &&
                (!scale || strcmp(scale, "50") != 0);
     }
     if (strcmp(option.key, "vita_frame_interpolation") == 0) {
-        const char *renderer = VitaSettings_GetOption("vita_renderer");
-        const char *postfx = VitaSettings_GetOption("vita_postfx");
+        const char *renderer = active_option_get("vita_renderer", global_mode);
+        const char *postfx = active_option_get("vita_postfx", global_mode);
         return renderer && strcmp(renderer, "high_octane") == 0 &&
                (!postfx || strcmp(postfx, "off") == 0);
     }
@@ -948,10 +1019,35 @@ static bool file_exists(const char *path)
 
 static void scan_cover_index(std::vector<CoverEntry> &covers)
 {
+    /* Scan loose PNG overrides in ux0:data/pcsx-awo/covers/ first so user-placed
+     * covers take priority over entries inside covers.psarc. */
+    std::set<std::string> override_names;
+    SceUID dir = sceIoDopen(COVERS_DIR);
+    if (dir >= 0) {
+        SceIoDirent ent;
+        memset(&ent, 0, sizeof(ent));
+        while (sceIoDread(dir, &ent) > 0) {
+            const std::string name(ent.d_name);
+            if (ends_with_ci(name, ".png")) {
+                CoverEntry cover;
+                cover.title = strip_extension(name);
+                cover.path = std::string(COVERS_DIR) + "/" + name;
+                cover.title_hash = title_root_hash(cover.title);
+                covers.push_back(cover);
+                override_names.insert(lower_ascii(name));
+            }
+            memset(&ent, 0, sizeof(ent));
+        }
+        sceIoDclose(dir);
+    }
+
     if (g_cover_archive.open(PCSX_AWO_COVERS_PSARC)) {
         const std::vector<std::string> &names = g_cover_archive.names();
         for (size_t i = 0; i < names.size(); ++i) {
             if (!ends_with_ci(names[i], ".png"))
+                continue;
+            if (!override_names.empty() &&
+                override_names.find(lower_ascii(names[i])) != override_names.end())
                 continue;
             CoverEntry cover;
             cover.title = strip_extension(names[i]);
@@ -959,37 +1055,15 @@ static void scan_cover_index(std::vector<CoverEntry> &covers)
             cover.title_hash = title_root_hash(cover.title);
             covers.push_back(cover);
         }
-        sceClibPrintf("[ROMSEL] FIOS2 PSARC indexed: %u covers, RAM cache %s\n",
-            (unsigned)covers.size(), g_cover_archive.cache_enabled() ? "enabled" : "disabled");
-        return;
+        sceClibPrintf("[ROMSEL] FIOS2 PSARC indexed: %u covers (%u overrides), RAM cache %s\n",
+            (unsigned)covers.size(), (unsigned)override_names.size(),
+            g_cover_archive.cache_enabled() ? "enabled" : "disabled");
     }
-
-    SceUID dir = sceIoDopen(COVERS_DIR);
-    if (dir < 0)
-        return;
-
-    SceIoDirent ent;
-    memset(&ent, 0, sizeof(ent));
-    while (sceIoDread(dir, &ent) > 0) {
-        const std::string name(ent.d_name);
-        if (ends_with_ci(name, ".png")) {
-            CoverEntry cover;
-            cover.title = strip_extension(name);
-            cover.path = std::string(COVERS_DIR) + "/" + name;
-            cover.title_hash = title_root_hash(cover.title);
-            covers.push_back(cover);
-        }
-        memset(&ent, 0, sizeof(ent));
-    }
-    sceIoDclose(dir);
 }
 
 static std::string resolve_cover_exact(const std::string &rom_title,
                                        const std::vector<CoverEntry> &covers)
 {
-    const std::string archive_name = rom_title + ".png";
-    if (g_cover_archive.contains(archive_name))
-        return COVER_PSARC_PREFIX + archive_name;
     const std::string exact = std::string(COVERS_DIR) + "/" + rom_title + ".png";
     if (file_exists(exact.c_str()))
         return exact;
@@ -999,7 +1073,37 @@ static std::string resolve_cover_exact(const std::string &rom_title,
         if (lower_ascii(covers[i].title) == wanted)
             return covers[i].path;
 
+    const std::string archive_name = rom_title + ".png";
+    if (g_cover_archive.contains(archive_name))
+        return COVER_PSARC_PREFIX + archive_name;
+
     return std::string();
+}
+
+static bool has_title_keyword(const std::string &lower_title, const char *keyword)
+{
+    return lower_title.find(keyword) != std::string::npos;
+}
+
+static int score_cover_candidate(const std::string &cover_title,
+                                 const std::string &region,
+                                 const char *mode,
+                                 int wanted_disc)
+{
+    int score = 0;
+    const std::string cover_lower = lower_ascii(cover_title);
+    if (mode && has_title_keyword(cover_lower, mode))
+        score += 8;
+    if (wanted_disc > 0) {
+        const int cdisc = vita_disc_grouping::disc_number(cover_title, NULL);
+        if (cdisc == wanted_disc)
+            score += 4;
+        else if (cdisc == 0)
+            score += 1;
+    }
+    if (!region.empty() && region_tag(cover_title) == region)
+        score += 2;
+    return score;
 }
 
 static std::string resolve_cover(const std::string &rom_title, const std::vector<CoverEntry> &covers)
@@ -1009,25 +1113,25 @@ static std::string resolve_cover(const std::string &rom_title, const std::vector
         return exact;
 
     const std::string root = canonical_title_root(rom_title);
+    const std::string wanted_lower = lower_ascii(rom_title);
     const std::string region = region_tag(rom_title);
+    const char *mode = has_title_keyword(wanted_lower, "simulation") ? "simulation" :
+                       (has_title_keyword(wanted_lower, "arcade") ? "arcade" : NULL);
+    const int wanted_disc = vita_disc_grouping::disc_number(rom_title, NULL);
+
+    int best_score = -1;
+    std::string best_path;
     for (size_t i = 0; i < covers.size(); ++i) {
         if (canonical_title_root(covers[i].title) != root)
             continue;
-        if (!region.empty() && region_tag(covers[i].title) != region)
-            continue;
-        return covers[i].path;
+        const int score = score_cover_candidate(covers[i].title, region, mode, wanted_disc);
+        if (score > best_score) {
+            best_score = score;
+            best_path = covers[i].path;
+        }
     }
 
-    for (size_t i = 0; i < covers.size(); ++i)
-        if (canonical_title_root(covers[i].title) == root)
-            return covers[i].path;
-
-    return std::string();
-}
-
-static bool has_title_keyword(const std::string &lower_title, const char *keyword)
-{
-    return lower_title.find(keyword) != std::string::npos;
+    return best_path;
 }
 
 static std::string resolve_cover_hash(uint64_t title_hash, const std::string &rom_title,
@@ -1038,39 +1142,23 @@ static std::string resolve_cover_hash(uint64_t title_hash, const std::string &ro
 
     const std::string wanted_lower = lower_ascii(rom_title);
     const std::string region = region_tag(rom_title);
-    const bool want_sim = has_title_keyword(wanted_lower, "simulation");
-    const bool want_arcade = has_title_keyword(wanted_lower, "arcade");
+    const char *mode = has_title_keyword(wanted_lower, "simulation") ? "simulation" :
+                       (has_title_keyword(wanted_lower, "arcade") ? "arcade" : NULL);
+    const int wanted_disc = vita_disc_grouping::disc_number(rom_title, NULL);
 
-    /* When multiple discs share one title_hash (e.g. GT2 Arcade vs Simulation),
-     * prefer the matching disc mode before falling back to region/first match. */
-    if (want_sim || want_arcade) {
-        const char *mode = want_sim ? "simulation" : "arcade";
-        if (!region.empty()) {
-            for (size_t i = 0; i < covers.size(); ++i) {
-                if (covers[i].title_hash == title_hash &&
-                    region_tag(covers[i].title) == region &&
-                    has_title_keyword(lower_ascii(covers[i].title), mode))
-                    return covers[i].path;
-            }
-        }
-        for (size_t i = 0; i < covers.size(); ++i) {
-            if (covers[i].title_hash == title_hash &&
-                has_title_keyword(lower_ascii(covers[i].title), mode))
-                return covers[i].path;
+    int best_score = -1;
+    std::string best_path;
+    for (size_t i = 0; i < covers.size(); ++i) {
+        if (covers[i].title_hash != title_hash)
+            continue;
+        const int score = score_cover_candidate(covers[i].title, region, mode, wanted_disc);
+        if (score > best_score) {
+            best_score = score;
+            best_path = covers[i].path;
         }
     }
 
-    if (!region.empty()) {
-        for (size_t i = 0; i < covers.size(); ++i)
-            if (covers[i].title_hash == title_hash && region_tag(covers[i].title) == region)
-                return covers[i].path;
-    }
-
-    for (size_t i = 0; i < covers.size(); ++i)
-        if (covers[i].title_hash == title_hash)
-            return covers[i].path;
-
-    return std::string();
+    return best_path;
 }
 
 static bool starts_with_ci(const std::string &value, const char *prefix)
@@ -1378,6 +1466,55 @@ static std::string serial_from_system_cnf(const unsigned char *data, size_t size
 static uint64_t disc_title_hash(const RomEntry &rom, std::string *serial_out,
                                 std::string *volume_out)
 {
+    if (ends_with_ci(rom.path, ".m3u")) {
+        const std::vector<std::string> members = read_m3u_members(rom.path);
+        for (size_t i = 0; i < members.size(); ++i) {
+            if (ends_with_ci(members[i], ".m3u"))
+                continue;
+            RomEntry disc;
+            disc.path = members[i];
+            std::string member_serial;
+            std::string member_volume;
+            const uint64_t hash = disc_title_hash(disc, &member_serial, &member_volume);
+            if (!member_serial.empty() || hash != 0) {
+                if (serial_out)
+                    *serial_out = member_serial;
+                if (volume_out)
+                    *volume_out = member_volume;
+                return hash;
+            }
+        }
+        return 0;
+    }
+
+    if (ends_with_ci(rom.path, ".chd")) {
+        char chd_serial[32] = {0};
+        char chd_volume[64] = {0};
+        if (!VitaChd_ReadDiscMetadata(rom.path.c_str(), chd_serial, sizeof(chd_serial),
+                                      chd_volume, sizeof(chd_volume)))
+            return 0;
+        const std::string serial(chd_serial);
+        if (serial_out)
+            *serial_out = serial;
+        if (volume_out)
+            *volume_out = chd_volume;
+        return serial.empty() ? 0 : title_hash_from_serial(serial);
+    }
+
+    if (ends_with_ci(rom.path, ".pbp")) {
+        vita_pbp::Info pbp;
+        if (vita_pbp::read_info(rom.path.c_str(), pbp) && !pbp.disc_id.empty()) {
+            const std::string serial = normalize_psx_serial(
+                (const unsigned char *)pbp.disc_id.data(), pbp.disc_id.size());
+            if (serial_out)
+                *serial_out = serial;
+            if (volume_out)
+                *volume_out = pbp.title;
+            return serial.empty() ? 0 : title_hash_from_serial(serial);
+        }
+        return 0;
+    }
+
     DataTrack track;
     if (!prepare_data_track(rom, track))
         return 0;
@@ -1488,6 +1625,35 @@ extern "C" int VitaRomSelector_GetMsaaSamples(const char *game_path)
 
 static std::string resolve_rom_cover(RomEntry &rom, const std::vector<CoverEntry> &covers)
 {
+    if (!rom.disc_members.empty()) {
+        rom.disc_cover_paths.clear();
+        rom.disc_cover_paths.resize(rom.disc_members.size());
+        rom.disc_serials.clear();
+        rom.disc_serials.resize(rom.disc_members.size());
+        for (size_t j = 0; j < rom.disc_members.size(); ++j) {
+            RomEntry member;
+            member.path = rom.disc_members[j];
+            const size_t slash = member.path.find_last_of("/\\");
+            member.name = slash == std::string::npos ? member.path : member.path.substr(slash + 1);
+            member.title = strip_extension(member.name);
+            rom.disc_cover_paths[j] = resolve_rom_cover(member, covers);
+            rom.disc_serials[j] = member.disc_serial;
+            if (rom.disc_serial.empty() && !member.disc_serial.empty())
+                rom.disc_serial = member.disc_serial;
+            if (rom.game_hash == 0 && member.game_hash != 0)
+                rom.game_hash = member.game_hash;
+        }
+        if (!rom.disc_cover_paths.empty() && !rom.disc_cover_paths[0].empty())
+            return rom.disc_cover_paths[0];
+        const std::string exact_m3u = resolve_cover_exact(rom.title, covers);
+        if (!exact_m3u.empty())
+            return exact_m3u;
+        const std::string hash_m3u = resolve_cover_hash(rom.game_hash, rom.title, covers);
+        if (!hash_m3u.empty())
+            return hash_m3u;
+        return resolve_cover(rom.title, covers);
+    }
+
     std::string serial;
     std::string volume;
     const uint64_t metadata_hash = ends_with_ci(rom.name, ".pbp") ?
@@ -1516,6 +1682,79 @@ static std::string resolve_rom_cover(RomEntry &rom, const std::vector<CoverEntry
         sceClibPrintf("[ROMSEL] no cover: %s serial=%s volume=%s\n",
             rom.title.c_str(), serial.c_str(), volume.c_str());
     return fallback;
+}
+
+struct LastPlayedState {
+    std::string last_path;
+    unsigned last_disc;
+    std::map<std::string, unsigned> game_discs;
+
+    LastPlayedState() : last_disc(0) {}
+};
+
+static void save_last_played(const LastPlayedState &state)
+{
+    FILE *f = fopen(PCSX_AWO_LAST_PLAYED_PATH, "wb");
+    if (!f)
+        return;
+    if (!state.last_path.empty())
+        fprintf(f, "path=%s\ndisc=%u\n", state.last_path.c_str(), state.last_disc);
+    for (std::map<std::string, unsigned>::const_iterator it = state.game_discs.begin();
+         it != state.game_discs.end(); ++it) {
+        if (!it->first.empty())
+            fprintf(f, "game_disc=%s|%u\n", it->first.c_str(), it->second);
+    }
+    fclose(f);
+}
+
+static bool load_last_played(LastPlayedState &state)
+{
+    state.last_path.clear();
+    state.last_disc = 0;
+    state.game_discs.clear();
+    FILE *f = fopen(PCSX_AWO_LAST_PLAYED_PATH, "rb");
+    if (!f)
+        return false;
+    char line[1400];
+    while (fgets(line, sizeof(line), f)) {
+        char *end = strpbrk(line, "\r\n");
+        if (end)
+            *end = '\0';
+        if (strncmp(line, "path=", 5) == 0) {
+            state.last_path = line + 5;
+        } else if (strncmp(line, "disc=", 5) == 0) {
+            state.last_disc = (unsigned)atoi(line + 5);
+        } else if (strncmp(line, "game_disc=", 10) == 0) {
+            const char *entry = line + 10;
+            const char *sep = strrchr(entry, '|');
+            if (sep && sep > entry) {
+                const std::string key = normalized_disc_path(std::string(entry, (size_t)(sep - entry)));
+                const unsigned disc = (unsigned)atoi(sep + 1);
+                if (!key.empty())
+                    state.game_discs[key] = disc;
+            }
+        }
+    }
+    fclose(f);
+    if (!state.last_path.empty()) {
+        const std::string key = normalized_disc_path(state.last_path);
+        if (state.game_discs.find(key) == state.game_discs.end())
+            state.game_discs[key] = state.last_disc;
+    }
+    return !state.last_path.empty() || !state.game_discs.empty();
+}
+
+extern "C" void VitaRomSelector_SaveLastDisc(const char *game_path, unsigned disc_index)
+{
+    if (!game_path || !game_path[0])
+        return;
+    LastPlayedState state;
+    load_last_played(state);
+    const std::string key = normalized_disc_path(game_path);
+    state.game_discs[key] = disc_index;
+    if (!state.last_path.empty() && normalized_disc_path(state.last_path) == key)
+        state.last_disc = disc_index;
+    save_last_played(state);
 }
 
 static void scan_rom_dir(const char *root, std::vector<RomEntry> &roms)
@@ -2263,9 +2502,53 @@ static void draw_footer_hints(ImDrawList *draw, float y,
     }
 }
 
+static bool g_reset_options_confirm = false;
+
+static void draw_system_status_bar(float right_x, float y)
+{
+    SceDateTime dt;
+    char time_buf[16] = "";
+    if (sceRtcGetCurrentClockLocalTime(&dt) >= 0)
+        snprintf(time_buf, sizeof(time_buf), "%02u:%02u", (unsigned)dt.hour, (unsigned)dt.minute);
+
+    const int batt = scePowerGetBatteryLifePercent();
+    const int charging = scePowerIsBatteryCharging();
+    char batt_buf[24] = "";
+    if (batt >= 0 && batt <= 100)
+        snprintf(batt_buf, sizeof(batt_buf), "%s %d%%", charging ? "CHG" : "BAT", batt);
+
+    ImVec4 batt_col(0.76f, 0.82f, 0.90f, 1.0f);
+    if (charging)
+        batt_col = ImVec4(0.35f, 0.90f, 0.55f, 1.0f);
+    else if (batt >= 0 && batt <= 15)
+        batt_col = ImVec4(0.96f, 0.36f, 0.36f, 1.0f);
+    else if (batt >= 0 && batt <= 25)
+        batt_col = ImVec4(0.98f, 0.76f, 0.28f, 1.0f);
+
+    float x = right_x;
+    if (batt_buf[0]) {
+        const ImVec2 sz = ImGui::CalcTextSize(batt_buf);
+        x -= sz.x;
+        ImGui::SetCursorPos(ImVec2(x, y));
+        ImGui::PushStyleColor(ImGuiCol_Text, batt_col);
+        ImGui::Text("%s", batt_buf);
+        ImGui::PopStyleColor();
+        x -= 16.0f;
+    }
+    if (time_buf[0]) {
+        const ImVec2 sz = ImGui::CalcTextSize(time_buf);
+        x -= sz.x;
+        ImGui::SetCursorPos(ImVec2(x, y));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.88f, 0.94f, 1.0f));
+        ImGui::Text("%s", time_buf);
+        ImGui::PopStyleColor();
+    }
+}
+
 static void draw_menu_footer(ImDrawList *draw, bool selector, bool marked,
                              bool pause_main = false, bool multi_disc = false,
-                             bool game_available = true, bool encrypted_pbp = false)
+                             bool game_available = true, bool encrypted_pbp = false,
+                             bool save_states_menu = false)
 {
     draw->AddRectFilled(ImVec2(0, 496), ImVec2(MENU_W, MENU_H),
         IM_COL32(9, 12, 26, 195));
@@ -2274,6 +2557,7 @@ static void draw_menu_footer(ImDrawList *draw, bool selector, bool marked,
     const float y = 510.0f;
     FooterHint hints[9];
     int count = 0;
+    char resume_hint[48];
     if (selector) {
         if (game_available) {
             hints[count++] = { PAD_HINT_CROSS, "Play" };
@@ -2286,16 +2570,26 @@ static void draw_menu_footer(ImDrawList *draw, bool selector, bool marked,
                 hints[count++] = { PAD_HINT_TRIANGLE, marked ? "Create set" : "Group" };
             hints[count++] = { PAD_HINT_START, "Options" };
             hints[count++] = { PAD_HINT_RIGHT_STICK, "Rotate" };
+        } else {
+            hints[count++] = { PAD_HINT_START, "Options" };
         }
         hints[count++] = { PAD_HINT_SELECT, "Folders" };
         hints[count++] = { PAD_HINT_CIRCLE, "Exit" };
+    } else if (save_states_menu) {
+        hints[count++] = { PAD_HINT_DPAD, "Select / Slot" };
+        hints[count++] = { PAD_HINT_CROSS, "Confirm" };
+        hints[count++] = { PAD_HINT_SQUARE, "Delete Slot" };
+        hints[count++] = { PAD_HINT_TRIANGLE, "Back" };
     } else {
         hints[count++] = { PAD_HINT_DPAD, "Select" };
         hints[count++] = { PAD_HINT_CROSS, "Confirm" };
-        if (pause_main)
-            hints[count++] = { PAD_HINT_START, "Start+Select: Resume" };
-        else
+        if (pause_main) {
+            snprintf(resume_hint, sizeof(resume_hint), "%s: Resume",
+                VitaSettings_GetMenuComboLabel());
+            hints[count++] = { PAD_HINT_START, resume_hint };
+        } else {
             hints[count++] = { PAD_HINT_SQUARE, "Back" };
+        }
     }
     draw_footer_hints(draw, y, hints, count);
 }
@@ -2415,21 +2709,26 @@ static void restore_overlay_gl_state(const OverlayGLState &state)
     set_gl_enable(GL_ALPHA_TEST, state.alpha_test);
 }
 
-static std::string selector_option_value(const SelectorOption &option)
+static std::string selector_option_value(const SelectorOption &option, bool global_mode)
 {
+    if (strcmp(option.key, "__vita_reset_options__") == 0)
+        return g_reset_options_confirm ? "Confirm? (Press X)" : "Press X";
     if (strcmp(option.key, "__vita_cheats_master__") == 0)
         return VitaCheats_IsMasterEnabled() ? "On" : "Off";
     if (strcmp(option.key, "__vita_cheat__") == 0)
         return VitaCheats_IsEnabled(option.choice_count) ? "On" : "Off";
 
-    const char *current = VitaSettings_GetOption(option.key);
+    const char *current = active_option_get(option.key, global_mode);
     if (!current)
         return "?";
 
     if (option.psx_clock) {
         if (strcmp(current, "auto") == 0)
-            return "Auto";
-        return std::string(current) + "%";
+            return "Auto (1.00x)";
+        const int clock = atoi(current);
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d%% (%.2fx)", clock, (float)clock / 57.0f);
+        return std::string(buf);
     }
 
     for (int i = 0; i < option.choice_count; ++i)
@@ -2468,27 +2767,61 @@ static void apply_aspect_setting(void)
     VitaCtrNativeRenderer_SetAspectMode(mode);
 }
 
-static void adjust_selector_option(int option_index, int direction)
+static void adjust_selector_option(int option_index, int direction, bool global_mode)
 {
-    if (option_index < 0 || option_index >= selector_option_count())
+    if (option_index < 0 || option_index >= selector_option_count(global_mode))
         return;
 
-    const SelectorOption &option = selector_visible_option(option_index);
-    if (strcmp(option.key, "__vita_cheats_master__") == 0) {
+    const SelectorOption &option = selector_visible_option(option_index, global_mode);
+    if (strcmp(option.key, "__vita_reset_options__") == 0) {
+        if (!g_reset_options_confirm) {
+            g_reset_options_confirm = true;
+            return;
+        }
+        g_reset_options_confirm = false;
+        if (global_mode)
+            VitaSettings_ResetGlobal();
+        else
+            VitaSettings_ResetCurrentGame();
+        apply_aspect_setting();
+        apply_resolution_setting();
+        VitaCheats_ApplyToCore();
+        return;
+    }
+    g_reset_options_confirm = false;
+    if (!global_mode && strcmp(option.key, "__vita_cheats_master__") == 0) {
         VitaCheats_SetMasterEnabled(!VitaCheats_IsMasterEnabled());
         return;
     }
-    if (strcmp(option.key, "__vita_cheat__") == 0) {
+    if (!global_mode && strcmp(option.key, "__vita_cheat__") == 0) {
         if (!VitaCheats_IsMasterEnabled())
             return;
         VitaCheats_SetEnabled(option.choice_count, !VitaCheats_IsEnabled(option.choice_count));
         return;
     }
-    if (!selector_option_available(option))
+    if (!selector_option_available(option, global_mode))
         return;
-    const char *current = VitaSettings_GetOption(option.key);
+    const char *current = active_option_get(option.key, global_mode);
     if (!current)
         return;
+
+    auto set_and_save = [&](const char *val) {
+        const bool changed = global_mode
+            ? (VitaSettings_SetGlobalOption(option.key, val) != 0)
+            : (VitaSettings_SetOption(option.key, val) != 0);
+        if (!changed)
+            return;
+        if (global_mode)
+            VitaSettings_SaveGlobal();
+        else
+            VitaSettings_Save();
+        if (strcmp(option.key, "vita_aspect_ratio") == 0 ||
+            strcmp(option.key, "vita_renderer") == 0)
+            apply_aspect_setting();
+        if (strcmp(option.key, "vita_resolution_scale") == 0 ||
+            strcmp(option.key, "vita_dynamic_resolution") == 0)
+            apply_resolution_setting();
+    };
 
     const VitaPostFXParameter *parameter = selector_postfx_parameter(option.key);
     if (parameter) {
@@ -2499,8 +2832,7 @@ static void adjust_selector_option(int option_index, int direction)
                    parameter->minimum));
         char text[16];
         snprintf(text, sizeof(text), "%.2f", next_value);
-        if (VitaSettings_SetOption(option.key, text))
-            VitaSettings_Save();
+        set_and_save(text);
         return;
     }
 
@@ -2515,8 +2847,7 @@ static void adjust_selector_option(int option_index, int direction)
             else
                 snprintf(value, sizeof(value), "%d", clock);
         }
-        if (VitaSettings_SetOption(option.key, value))
-            VitaSettings_Save();
+        set_and_save(value);
         return;
     }
 
@@ -2534,22 +2865,15 @@ static void adjust_selector_option(int option_index, int direction)
             current_index = option.choice_count - 1;
         if (current_index >= option.choice_count)
             current_index = 0;
-        if (selector_choice_available(option, current_index))
+        if (selector_choice_available(option, current_index, global_mode))
             break;
     }
 
-    if (VitaSettings_SetOption(option.key, option.choices[current_index].value)) {
-        VitaSettings_Save();
-        if (strcmp(option.key, "vita_aspect_ratio") == 0 ||
-            strcmp(option.key, "vita_renderer") == 0)
-            apply_aspect_setting();
-        if (strcmp(option.key, "vita_resolution_scale") == 0 ||
-            strcmp(option.key, "vita_dynamic_resolution") == 0)
-            apply_resolution_setting();
-    }
+    set_and_save(option.choices[current_index].value);
 }
 
-static void draw_selector_options(int selected, const char *game_title)
+static void draw_selector_options(int selected, const char *game_title,
+                                  bool global_mode, bool has_game)
 {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -2567,25 +2891,79 @@ static void draw_selector_options(int selected, const char *game_title)
     const float content_x = 120.0f;
     const float content_w = (float)MENU_W - content_x * 2.0f;
     const float row_h = 26.0f;
-    const float options_top = 100.0f;
+    const float options_top = 102.0f;
     const float options_bottom = 438.0f;
     const float scrollbar_x = content_x + content_w - 6.0f;
     const float option_right = scrollbar_x - 14.0f;
-    const int option_count = selector_option_count();
+    const int option_count = selector_option_count(global_mode);
+    const ImU32 accent_col = global_mode
+        ? IM_COL32(248, 188, 60, 255)
+        : IM_COL32(0, 190, 220, 255);
+    const ImVec4 category_col = global_mode
+        ? ImVec4(0.97f, 0.76f, 0.30f, 1.0f)
+        : ImVec4(0.35f, 0.78f, 0.92f, 1.0f);
     ImDrawList *draw = ImGui::GetWindowDrawList();
 
-    ImGui::SetWindowFontScale(1.35f);
-    ImGui::SetCursorPos(ImVec2(content_x, 48.0f));
-    ImGui::Text("GAME OPTIONS");
-    ImGui::SetWindowFontScale(1.0f);
-    if (game_title && game_title[0]) {
-        const std::string title = fit_ui_title(game_title, menu_font(g_font_body),
-            content_w - 230.0f);
-        ImGui::SetCursorPos(ImVec2(content_x + 230.0f, 56.0f));
+    /* Header mode tabs: [ GAME OPTIONS ]  [ GLOBAL OPTIONS ]  (L/R) */
+    const float tab_y = 46.0f;
+    const float tab_h = 30.0f;
+    float tab_x = content_x;
+    if (has_game) {
+        const float game_tab_w = 148.0f;
+        const float global_tab_w = 166.0f;
+        const bool g_active = !global_mode;
+        draw->AddRectFilled(ImVec2(tab_x, tab_y), ImVec2(tab_x + game_tab_w, tab_y + tab_h),
+            g_active ? IM_COL32(16, 108, 132, 230) : IM_COL32(30, 35, 42, 200), 5.0f);
+        draw->AddRect(ImVec2(tab_x, tab_y), ImVec2(tab_x + game_tab_w, tab_y + tab_h),
+            g_active ? IM_COL32(0, 205, 235, 255) : IM_COL32(90, 100, 115, 140), 5.0f);
+        const ImVec2 gsz = ImGui::CalcTextSize("GAME OPTIONS");
+        ImGui::SetCursorPos(ImVec2(tab_x + (game_tab_w - gsz.x) * 0.5f, tab_y + (tab_h - gsz.y) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Text,
+            g_active ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(0.58f, 0.63f, 0.70f, 1.0f));
+        ImGui::Text("GAME OPTIONS");
+        ImGui::PopStyleColor();
+        tab_x += game_tab_w + 8.0f;
+
+        draw->AddRectFilled(ImVec2(tab_x, tab_y), ImVec2(tab_x + global_tab_w, tab_y + tab_h),
+            global_mode ? IM_COL32(150, 102, 20, 230) : IM_COL32(30, 35, 42, 200), 5.0f);
+        draw->AddRect(ImVec2(tab_x, tab_y), ImVec2(tab_x + global_tab_w, tab_y + tab_h),
+            global_mode ? IM_COL32(248, 188, 60, 255) : IM_COL32(90, 100, 115, 140), 5.0f);
+        const ImVec2 glsz = ImGui::CalcTextSize("GLOBAL OPTIONS");
+        ImGui::SetCursorPos(ImVec2(tab_x + (global_tab_w - glsz.x) * 0.5f, tab_y + (tab_h - glsz.y) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Text,
+            global_mode ? ImVec4(1.0f, 0.97f, 0.88f, 1.0f) : ImVec4(0.58f, 0.63f, 0.70f, 1.0f));
+        ImGui::Text("GLOBAL OPTIONS");
+        ImGui::PopStyleColor();
+        tab_x += global_tab_w + 10.0f;
+
+        ImGui::SetCursorPos(ImVec2(tab_x, tab_y + 6.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.74f, 0.82f, 1.0f));
+        ImGui::Text("(L/R)");
+        ImGui::PopStyleColor();
+        tab_x += 48.0f;
+    } else {
+        const float global_tab_w = 166.0f;
+        draw->AddRectFilled(ImVec2(tab_x, tab_y), ImVec2(tab_x + global_tab_w, tab_y + tab_h),
+            IM_COL32(150, 102, 20, 230), 5.0f);
+        draw->AddRect(ImVec2(tab_x, tab_y), ImVec2(tab_x + global_tab_w, tab_y + tab_h),
+            IM_COL32(248, 188, 60, 255), 5.0f);
+        const ImVec2 glsz = ImGui::CalcTextSize("GLOBAL OPTIONS");
+        ImGui::SetCursorPos(ImVec2(tab_x + (global_tab_w - glsz.x) * 0.5f, tab_y + (tab_h - glsz.y) * 0.5f));
+        ImGui::Text("GLOBAL OPTIONS");
+        tab_x += global_tab_w + 14.0f;
+    }
+
+    const float subtitle_max_w = (content_x + content_w - 150.0f) - tab_x;
+    if (subtitle_max_w > 50.0f) {
+        const char *sub_raw = global_mode ? "Applies to all games" :
+            (game_title && game_title[0] ? game_title : "* = Game override");
+        const std::string sub = fit_ui_title(sub_raw, menu_font(g_font_body), subtitle_max_w);
+        ImGui::SetCursorPos(ImVec2(tab_x, tab_y + 6.0f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.70f, 0.78f, 1.0f));
-        ImGui::Text("%s", title.c_str());
+        ImGui::Text("%s", sub.c_str());
         ImGui::PopStyleColor();
     }
+    draw_system_status_bar(content_x + content_w, tab_y + 6.0f);
     draw->AddLine(ImVec2(content_x, 88.0f),
         ImVec2((float)MENU_W - content_x, 88.0f),
         IM_COL32(220, 220, 220, 150), 1.0f);
@@ -2593,7 +2971,7 @@ static void draw_selector_options(int selected, const char *game_title)
     float selected_y = options_top;
     const char *last_category = NULL;
     for (int i = 0; i < option_count; ++i) {
-        const SelectorOption &option = selector_visible_option(i);
+        const SelectorOption &option = selector_visible_option(i, global_mode);
         if (!last_category || strcmp(last_category, option.category) != 0) {
             layout_y += 20.0f;
             last_category = option.category;
@@ -2616,17 +2994,17 @@ static void draw_selector_options(int selected, const char *game_title)
         draw->AddRectFilled(ImVec2(scrollbar_x, options_top),
             ImVec2(scrollbar_x + 6.0f, options_bottom), IM_COL32(47, 56, 63, 185), 3.0f);
         draw->AddRectFilled(ImVec2(scrollbar_x, thumb_y),
-            ImVec2(scrollbar_x + 6.0f, thumb_y + thumb_h), IM_COL32(0, 190, 220, 240), 3.0f);
+            ImVec2(scrollbar_x + 6.0f, thumb_y + thumb_h), accent_col, 3.0f);
     }
 
     ImGui::PushClipRect(ImVec2(content_x, options_top),
         ImVec2(option_right, options_bottom), true);
     for (int i = 0; i < option_count; ++i) {
-        const SelectorOption &option = selector_visible_option(i);
+        const SelectorOption &option = selector_visible_option(i, global_mode);
         if (!last_category || strcmp(last_category, option.category) != 0) {
             if (y + 20.0f > options_top && y < options_bottom) {
                 ImGui::SetCursorPos(ImVec2(content_x, y));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.35f, 0.78f, 0.92f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, category_col);
                 ImGui::Text("%s", option.category);
                 ImGui::PopStyleColor();
             }
@@ -2639,10 +3017,12 @@ static void draw_selector_options(int selected, const char *game_title)
                 draw->AddRectFilled(ImVec2(content_x, y),
                     ImVec2(option_right, y + row_h), IM_COL32(38, 42, 47, 220));
                 draw->AddRect(ImVec2(content_x, y),
-                    ImVec2(option_right, y + row_h), IM_COL32(0, 190, 220, 255));
+                    ImVec2(option_right, y + row_h), accent_col);
             }
 
-            const bool unavailable = !selector_option_available(option);
+            const bool unavailable = !selector_option_available(option, global_mode);
+            const bool overridden = !global_mode &&
+                option.key[0] != '_' && VitaSettings_IsOptionOverridden(option.key);
             if (unavailable)
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.47f, 0.49f, 1.0f));
             ImGui::SetCursorPos(ImVec2(content_x + 18.0f, y + 5.0f));
@@ -2650,17 +3030,22 @@ static void draw_selector_options(int selected, const char *game_title)
             if (unavailable)
                 ImGui::PopStyleColor();
 
-            const std::string value = selector_option_value(option);
+            std::string value = selector_option_value(option, global_mode);
+            if (overridden)
+                value = "* " + value;
             const ImVec2 value_size = ImGui::CalcTextSize(value.c_str());
             ImGui::SetCursorPos(ImVec2(option_right - value_size.x - 18.0f, y + 5.0f));
+            const char *aspect_val = active_option_get("vita_aspect_ratio", global_mode);
             const bool inactive = unavailable ||
-                (strcmp(option.key, "vita_aspect_ratio") == 0 &&
+                (strcmp(option.key, "vita_aspect_ratio") == 0 && aspect_val &&
                  !selector_choice_available(option,
-                     strcmp(VitaSettings_GetOption("vita_aspect_ratio"), "16:9_unstretched") == 0 ? 2 : 0));
+                     strcmp(aspect_val, "16:9_unstretched") == 0 ? 2 : 0, global_mode));
             if (inactive)
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.47f, 0.49f, 1.0f));
+            else if (overridden)
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.32f, 0.90f, 1.0f, 1.0f));
             ImGui::Text("%s", value.c_str());
-            if (inactive)
+            if (inactive || overridden)
                 ImGui::PopStyleColor();
         }
         y += row_h;
@@ -2677,17 +3062,18 @@ static void draw_selector_options(int selected, const char *game_title)
         ImGui::PushTextWrapPos(content_x + content_w);
         ImGui::PushClipRect(ImVec2(content_x, description_y),
             ImVec2(content_x + content_w, MENU_H - 43.0f), true);
-        const SelectorOption &option = selector_visible_option(selected);
-        const bool unavailable = !selector_option_available(option);
-        const bool inactive = strcmp(option.key, "vita_aspect_ratio") == 0 &&
-            strcmp(VitaSettings_GetOption("vita_aspect_ratio"), "16:9_unstretched") == 0 &&
-            !selector_choice_available(option, 2);
+        const SelectorOption &option = selector_visible_option(selected, global_mode);
+        const bool unavailable = !selector_option_available(option, global_mode);
+        const char *aspect_val = active_option_get("vita_aspect_ratio", global_mode);
+        const bool inactive = strcmp(option.key, "vita_aspect_ratio") == 0 && aspect_val &&
+            strcmp(aspect_val, "16:9_unstretched") == 0 &&
+            !selector_choice_available(option, 2, global_mode);
         const bool interpolation = strcmp(option.key, "vita_frame_interpolation") == 0;
         const bool high_octane_opt = strcmp(option.key, "vita_resolution_scale") == 0 ||
             strcmp(option.key, "vita_msaa") == 0 ||
             strcmp(option.key, "vita_dynamic_resolution") == 0;
         const bool cheat_opt = strcmp(option.key, "__vita_cheat__") == 0;
-        const char *renderer = VitaSettings_GetOption("vita_renderer");
+        const char *renderer = active_option_get("vita_renderer", global_mode);
         const char *desc_text = option.description;
         if (unavailable) {
             if (cheat_opt)
@@ -2911,8 +3297,12 @@ static void draw_text_overlay(const std::vector<RomEntry> &roms, int selected,
                         ImVec2(px + 13, y + row_height - 3),
                         IM_COL32(255, 193, 61, 255));
                 }
-                char disc_label[24];
-                snprintf(disc_label, sizeof(disc_label), "DISC %u", (unsigned)i + 1);
+                char disc_label[48];
+                if (!pbp_disc_set && i < rom.disc_serials.size() && !rom.disc_serials[i].empty())
+                    snprintf(disc_label, sizeof(disc_label), "DISC %u  (%s)",
+                        (unsigned)i + 1, rom.disc_serials[i].c_str());
+                else
+                    snprintf(disc_label, sizeof(disc_label), "DISC %u", (unsigned)i + 1);
                 draw->AddText(small, small->FontSize, ImVec2(px + 22, y + 5),
                     i == selected_disc ? IM_COL32(255, 214, 124, 255) :
                         IM_COL32(225, 231, 249, 255),
@@ -3049,22 +3439,28 @@ static void draw_pause_menu(int selected, const VitaDiscInfo *discs)
     const float content_w = (float)MENU_W - content_x * 2.0f;
 
     ImGui::SetWindowFontScale(1.35f);
-    ImGui::SetCursorPos(ImVec2(content_x, 82.0f));
+    ImGui::SetCursorPos(ImVec2(content_x, 60.0f));
     ImGui::Text("PAUSED");
     ImGui::SetWindowFontScale(1.0f);
+    draw_system_status_bar(content_x + content_w, 68.0f);
 
     ImDrawList *draw = ImGui::GetWindowDrawList();
-    draw->AddLine(ImVec2(content_x, 126.0f),
-        ImVec2((float)MENU_W - content_x, 126.0f),
+    draw->AddLine(ImVec2(content_x, 102.0f),
+        ImVec2((float)MENU_W - content_x, 102.0f),
         IM_COL32(220, 220, 220, 150), 1.0f);
 
-    static const char *items[] = { "Resume Game", "Restart Game", "Change Disc", "Save States", "Options", "Close Game" };
+    static const char *items[] = {
+        "Resume Game", "Fast Forward", "Restart Game", "Change Disc",
+        "Save States", "Options", "Close Game"
+    };
     const bool has_discs = discs && discs->count > 1;
-    const int item_count = has_discs ? 6 : 5;
-    const float first_row_y = 154.0f;
-    const float row_h = 46.0f;
+    const int item_count = has_discs ? 7 : 6;
+    const float first_row_y = 122.0f;
+    const float row_h = 42.0f;
+    const float row_step = 50.0f;
     for (int i = 0; i < item_count; ++i) {
-        const float row_y = first_row_y + i * 56.0f;
+        const int logical = i + (!has_discs && i > 2 ? 1 : 0);
+        const float row_y = first_row_y + i * row_step;
         if (selected == i) {
             draw->AddRectFilled(ImVec2(content_x, row_y),
                 ImVec2(content_x + content_w, row_y + row_h),
@@ -3073,9 +3469,18 @@ static void draw_pause_menu(int selected, const VitaDiscInfo *discs)
                 ImVec2(content_x + content_w, row_y + row_h),
                 IM_COL32(0, 190, 220, 255));
         }
-        ImGui::SetCursorPos(ImVec2(content_x + 24.0f, row_y + 14.0f));
-        ImGui::Text("%s", items[i + (!has_discs && i > 1 ? 1 : 0)]);
-        if (has_discs && i == 2) {
+        ImGui::SetCursorPos(ImVec2(content_x + 24.0f, row_y + 12.0f));
+        ImGui::Text("%s", items[logical]);
+        if (logical == 1) {
+            const bool ff = VitaFastForward_IsEnabled() != 0;
+            const char *ff_text = ff ? "On" : "Off";
+            const ImVec2 sz = ImGui::CalcTextSize(ff_text);
+            ImGui::SetCursorPos(ImVec2(content_x + content_w - sz.x - 24.0f, row_y + 12.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                ff ? ImVec4(0.30f, 0.90f, 0.55f, 1.0f) : ImVec4(0.65f, 0.70f, 0.78f, 1.0f));
+            ImGui::Text("%s", ff_text);
+            ImGui::PopStyleColor();
+        } else if (logical == 3) {
             char status[40];
             if (discs->current < discs->count)
                 snprintf(status, sizeof(status), "Disc %u/%u", discs->current + 1, discs->count);
@@ -3083,7 +3488,7 @@ static void draw_pause_menu(int selected, const VitaDiscInfo *discs)
                 snprintf(status, sizeof(status), "No disc inserted");
             const ImVec2 status_size = ImGui::CalcTextSize(status);
             ImGui::SetCursorPos(ImVec2(content_x + content_w - status_size.x - 24.0f,
-                row_y + 14.0f));
+                row_y + 12.0f));
             ImGui::Text("%s", status);
         }
     }
@@ -3094,7 +3499,13 @@ static void draw_pause_menu(int selected, const VitaDiscInfo *discs)
     ImGui::PopStyleVar(3);
 }
 
-static void draw_save_states_menu(int selected, const char *game_path)
+static void draw_save_states_menu(int selected, const char *game_path,
+                                  const VitaDiscInfo *discs,
+                                  const bool slot_exists[10],
+                                  const VitaSaveStateInfo &slot_info,
+                                  GLuint thumb_tex, int thumb_w, int thumb_h,
+                                  int delete_confirm_slot,
+                                  const char *status_text)
 {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -3112,23 +3523,52 @@ static void draw_save_states_menu(int selected, const char *game_path)
     const float content_x = 110.0f;
     const float content_w = (float)MENU_W - content_x * 2.0f;
     ImGui::SetWindowFontScale(1.35f);
-    ImGui::SetCursorPos(ImVec2(content_x, 82.0f));
+    ImGui::SetCursorPos(ImVec2(content_x, 46.0f));
     ImGui::Text("SAVE STATES");
     ImGui::SetWindowFontScale(1.0f);
+    draw_system_status_bar(content_x + content_w, 54.0f);
 
     ImDrawList *draw = ImGui::GetWindowDrawList();
-    draw->AddLine(ImVec2(content_x, 126.0f),
-        ImVec2((float)MENU_W - content_x, 126.0f),
+    draw->AddLine(ImVec2(content_x, 86.0f),
+        ImVec2((float)MENU_W - content_x, 86.0f),
         IM_COL32(220, 220, 220, 150), 1.0f);
 
-    static const char *items[] = { "Save State", "Load State", "State Slot" };
+    /* Visual 0..9 slot strip */
     const int state_slot = VitaSaveStates_GetSlot();
-    const bool state_exists = VitaSaveStates_Exists(game_path, state_slot);
-    const float first_row_y = 154.0f;
-    const float row_h = 46.0f;
+    const float strip_y = 95.0f;
+    const float pill_h = 24.0f;
+    const float pill_gap = 6.0f;
+    const float pill_w = (content_w - pill_gap * 9.0f) / 10.0f;
+    for (int s = 0; s < 10; ++s) {
+        const float px = content_x + s * (pill_w + pill_gap);
+        const bool is_cur = (s == state_slot);
+        const bool used = slot_exists[s];
+        const ImU32 bg = is_cur
+            ? (used ? IM_COL32(18, 128, 150, 235) : IM_COL32(50, 62, 74, 235))
+            : (used ? IM_COL32(20, 82, 92, 200) : IM_COL32(24, 28, 34, 185));
+        const ImU32 border = is_cur
+            ? IM_COL32(0, 210, 240, 255)
+            : (used ? IM_COL32(45, 160, 175, 160) : IM_COL32(80, 90, 105, 120));
+        draw->AddRectFilled(ImVec2(px, strip_y), ImVec2(px + pill_w, strip_y + pill_h), bg, 4.0f);
+        draw->AddRect(ImVec2(px, strip_y), ImVec2(px + pill_w, strip_y + pill_h), border, 4.0f);
+        char num[4];
+        snprintf(num, sizeof(num), "%d", s);
+        const ImVec2 tsz = ImGui::CalcTextSize(num);
+        ImGui::SetCursorPos(ImVec2(px + (pill_w - tsz.x) * 0.5f, strip_y + (pill_h - tsz.y) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Text,
+            (is_cur || used) ? ImVec4(0.96f, 0.98f, 1.0f, 1.0f) : ImVec4(0.55f, 0.59f, 0.65f, 1.0f));
+        ImGui::Text("%s", num);
+        ImGui::PopStyleColor();
+    }
+
+    static const char *items[] = { "Save State", "Load State", "State Slot" };
+    const bool state_exists = slot_info.exists;
+    const float first_row_y = 128.0f;
+    const float row_h = 38.0f;
+    const float row_step = 45.0f;
 
     for (int i = 0; i < 3; ++i) {
-        const float row_y = first_row_y + i * 56.0f;
+        const float row_y = first_row_y + i * row_step;
         if (selected == i) {
             draw->AddRectFilled(ImVec2(content_x, row_y),
                 ImVec2(content_x + content_w, row_y + row_h),
@@ -3138,7 +3578,7 @@ static void draw_save_states_menu(int selected, const char *game_path)
                 IM_COL32(0, 190, 220, 255));
         }
 
-        ImGui::SetCursorPos(ImVec2(content_x + 24.0f, row_y + 14.0f));
+        ImGui::SetCursorPos(ImVec2(content_x + 22.0f, row_y + 10.0f));
         if (i == 1 && !state_exists)
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.48f, 0.50f, 0.53f, 1.0f));
         ImGui::Text("%s", items[i]);
@@ -3146,17 +3586,150 @@ static void draw_save_states_menu(int selected, const char *game_path)
             ImGui::PopStyleColor();
 
         if (i == 2) {
-            char slot_text[32];
-            snprintf(slot_text, sizeof(slot_text), "%d%s", state_slot,
-                state_exists ? "  Saved" : "  Empty");
+            char slot_text[48];
+            snprintf(slot_text, sizeof(slot_text), "<  Slot %d (%s)  >", state_slot,
+                state_exists ? "Saved" : "Empty");
             const ImVec2 slot_size = ImGui::CalcTextSize(slot_text);
-            ImGui::SetCursorPos(ImVec2(content_x + content_w - slot_size.x - 24.0f,
-                row_y + 14.0f));
+            ImGui::SetCursorPos(ImVec2(content_x + content_w - slot_size.x - 22.0f,
+                row_y + 10.0f));
             ImGui::Text("%s", slot_text);
         }
     }
 
-    draw_menu_footer(draw, false, false);
+    /* Preview & Metadata panel below the 3 rows */
+    const float card_y = 268.0f;
+    const float card_h = 212.0f;
+    draw->AddRectFilled(ImVec2(content_x, card_y),
+        ImVec2(content_x + content_w, card_y + card_h),
+        IM_COL32(18, 22, 28, 220), 6.0f);
+    draw->AddRect(ImVec2(content_x, card_y),
+        ImVec2(content_x + content_w, card_y + card_h),
+        IM_COL32(80, 110, 130, 150), 6.0f);
+
+    /* Left: Thumbnail box */
+    const float box_x = content_x + 14.0f;
+    const float box_y = card_y + 14.0f;
+    const float box_w = 276.0f;
+    const float box_h = card_h - 28.0f;
+    draw->AddRectFilled(ImVec2(box_x, box_y), ImVec2(box_x + box_w, box_y + box_h),
+        IM_COL32(10, 12, 16, 240), 4.0f);
+    if (thumb_tex != 0 && thumb_w > 0 && thumb_h > 0) {
+        const float scale = std::min((box_w - 4.0f) / (float)thumb_w,
+                                     (box_h - 4.0f) / (float)thumb_h);
+        const float draw_w = (float)thumb_w * scale;
+        const float draw_h = (float)thumb_h * scale;
+        const float img_x = box_x + (box_w - draw_w) * 0.5f;
+        const float img_y = box_y + (box_h - draw_h) * 0.5f;
+        draw->AddImage((ImTextureID)(uintptr_t)thumb_tex,
+            ImVec2(img_x, img_y), ImVec2(img_x + draw_w, img_y + draw_h));
+    } else {
+        const char *placeholder = state_exists ? "No Preview" : "Empty Slot";
+        const ImVec2 psz = ImGui::CalcTextSize(placeholder);
+        ImGui::SetCursorPos(ImVec2(box_x + (box_w - psz.x) * 0.5f,
+            box_y + (box_h - psz.y) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.50f, 0.55f, 0.62f, 1.0f));
+        ImGui::Text("%s", placeholder);
+        ImGui::PopStyleColor();
+    }
+    draw->AddRect(ImVec2(box_x, box_y), ImVec2(box_x + box_w, box_y + box_h),
+        IM_COL32(90, 125, 145, 160), 4.0f);
+
+    /* Right: Metadata & status */
+    const float meta_x = box_x + box_w + 20.0f;
+    const float meta_w = (content_x + content_w - 16.0f) - meta_x;
+    float my = card_y + 16.0f;
+
+    ImGui::SetCursorPos(ImVec2(meta_x, my));
+    ImGui::SetWindowFontScale(1.12f);
+    ImGui::Text("SLOT %d", state_slot);
+    ImGui::SetWindowFontScale(1.0f);
+
+    const char *badge = state_exists ? "SAVED" : "EMPTY";
+    const ImVec2 bsz = ImGui::CalcTextSize(badge);
+    const float bx = meta_x + 86.0f;
+    draw->AddRectFilled(ImVec2(bx, my - 1.0f), ImVec2(bx + bsz.x + 16.0f, my + bsz.y + 5.0f),
+        state_exists ? IM_COL32(22, 130, 74, 225) : IM_COL32(68, 76, 88, 210), 4.0f);
+    ImGui::SetCursorPos(ImVec2(bx + 8.0f, my + 2.0f));
+    ImGui::Text("%s", badge);
+
+    my += 30.0f;
+    draw->AddLine(ImVec2(meta_x, my), ImVec2(meta_x + meta_w, my),
+        IM_COL32(120, 145, 165, 100), 1.0f);
+    my += 12.0f;
+
+    char date_str[48] = "--";
+    char size_str[32] = "--";
+    if (state_exists) {
+        if (slot_info.year >= 1970) {
+            snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d   %02d:%02d:%02d",
+                slot_info.year, slot_info.month, slot_info.day,
+                slot_info.hour, slot_info.minute, slot_info.second);
+        } else {
+            snprintf(date_str, sizeof(date_str), "Unknown date");
+        }
+        if (slot_info.size_bytes >= 1024u * 1024u) {
+            snprintf(size_str, sizeof(size_str), "%.2f MB",
+                (double)slot_info.size_bytes / (1024.0 * 1024.0));
+        } else {
+            snprintf(size_str, sizeof(size_str), "%.1f KB",
+                (double)slot_info.size_bytes / 1024.0);
+        }
+    }
+
+    const ImVec4 label_col(0.58f, 0.72f, 0.84f, 1.0f);
+    ImGui::SetCursorPos(ImVec2(meta_x, my));
+    ImGui::PushStyleColor(ImGuiCol_Text, label_col);
+    ImGui::Text("Date:");
+    ImGui::PopStyleColor();
+    ImGui::SetCursorPos(ImVec2(meta_x + 64.0f, my));
+    ImGui::Text("%s", date_str);
+    my += 24.0f;
+
+    ImGui::SetCursorPos(ImVec2(meta_x, my));
+    ImGui::PushStyleColor(ImGuiCol_Text, label_col);
+    ImGui::Text("Size:");
+    ImGui::PopStyleColor();
+    ImGui::SetCursorPos(ImVec2(meta_x + 64.0f, my));
+    ImGui::Text("%s", size_str);
+    my += 24.0f;
+
+    if (discs && discs->count > 1) {
+        ImGui::SetCursorPos(ImVec2(meta_x, my));
+        ImGui::PushStyleColor(ImGuiCol_Text, label_col);
+        ImGui::Text("Disc:");
+        ImGui::PopStyleColor();
+        ImGui::SetCursorPos(ImVec2(meta_x + 64.0f, my));
+        ImGui::Text("Disc %u / %u", discs->current + 1, discs->count);
+        my += 24.0f;
+    }
+
+    ImGui::SetCursorPos(ImVec2(meta_x, card_y + card_h - 62.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.62f, 0.70f, 1.0f));
+    ImGui::Text("Tip: Press L / R from any row to switch slots");
+    ImGui::PopStyleColor();
+
+    if (delete_confirm_slot == state_slot && state_exists) {
+        char confirm_msg[64];
+        snprintf(confirm_msg, sizeof(confirm_msg), "Press Square again to delete Slot %d", state_slot);
+        draw->AddRectFilled(ImVec2(meta_x, card_y + card_h - 36.0f),
+            ImVec2(meta_x + meta_w, card_y + card_h - 10.0f),
+            IM_COL32(150, 72, 16, 220), 4.0f);
+        ImGui::SetCursorPos(ImVec2(meta_x + 10.0f, card_y + card_h - 31.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.94f, 0.75f, 1.0f));
+        ImGui::Text("%s", confirm_msg);
+        ImGui::PopStyleColor();
+    } else if (status_text && status_text[0]) {
+        draw->AddRectFilled(ImVec2(meta_x, card_y + card_h - 36.0f),
+            ImVec2(meta_x + meta_w, card_y + card_h - 10.0f),
+            IM_COL32(20, 108, 72, 210), 4.0f);
+        ImGui::SetCursorPos(ImVec2(meta_x + 10.0f, card_y + card_h - 31.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.86f, 1.0f, 0.90f, 1.0f));
+        ImGui::Text("%s", status_text);
+        ImGui::PopStyleColor();
+    }
+
+    (void)game_path;
+    draw_menu_footer(draw, false, false, false, false, true, false, true);
     ImGui::End();
     ImGui::PopStyleColor(2);
     ImGui::PopStyleVar(3);
@@ -3183,6 +3756,7 @@ static void draw_disc_menu(unsigned selected, const VitaDiscInfo *discs)
     ImGui::SetCursorPos(ImVec2(content_x, 70.0f));
     ImGui::Text("CHANGE DISC");
     ImGui::SetWindowFontScale(1.0f);
+    draw_system_status_bar(content_x + content_w, 78.0f);
     ImDrawList *draw = ImGui::GetWindowDrawList();
     draw->AddLine(ImVec2(content_x, 114.0f),
         ImVec2((float)MENU_W - content_x, 114.0f),
@@ -3213,6 +3787,109 @@ static void draw_disc_menu(unsigned selected, const VitaDiscInfo *discs)
     ImGui::End();
     ImGui::PopStyleColor(2);
     ImGui::PopStyleVar(3);
+}
+
+static bool pause_top_touch_held(void)
+{
+    static bool panel_checked = false;
+    static bool panel_ok = false;
+    static SceTouchPanelInfo panel;
+    if (!panel_checked) {
+        panel_checked = true;
+        panel_ok = sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &panel) >= 0;
+    }
+    if (!panel_ok)
+        return false;
+    SceTouchData touch;
+    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) <= 0 || (touch.status & 0x00010000u))
+        return false;
+    const unsigned count = touch.reportNum < SCE_TOUCH_MAX_REPORT ?
+                           touch.reportNum : SCE_TOUCH_MAX_REPORT;
+    const int w = panel.maxAaX - panel.minAaX;
+    const int h = panel.maxAaY - panel.minAaY;
+    if (w <= 0 || h <= 0)
+        return false;
+    for (unsigned i = 0; i < count; ++i) {
+        const SceTouchReport &r = touch.report[i];
+        if (r.info & SCE_TOUCH_REPORT_INFO_HIDE_UPPER_LAYER)
+            continue;
+        if (r.x >= panel.minAaX + (w * 3) / 10 &&
+            r.x <= panel.minAaX + (w * 7) / 10 &&
+            r.y <= panel.minAaY + (h * 18) / 100)
+            return true;
+    }
+    return false;
+}
+
+static void capture_state_thumbnail_task(void *arg)
+{
+    const ThumbnailCaptureTask *task = (const ThumbnailCaptureTask *)arg;
+    if (!task || !task->game_path || !task->game_path[0])
+        return;
+
+    VitaCtrNativeRenderer_PresentCurrentFrame();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glFinish();
+
+    std::vector<uint8_t> rgba((size_t)MENU_W * MENU_H * 4u);
+    glReadPixels(0, 0, MENU_W, MENU_H, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+
+    /* Detect 4:3 pillarboxes (~117px black bars on left/right) so 4:3 games
+     * produce a clean 4:3 thumbnail while 16:9 games keep full widescreen. */
+    int crop_x = 0;
+    int crop_w = MENU_W;
+    bool bars_black = true;
+    for (int sy = 40; sy < MENU_H - 40 && bars_black; sy += 48) {
+        const uint8_t *row = &rgba[(size_t)sy * MENU_W * 4u];
+        for (int sx = 8; sx < 108; sx += 16) {
+            if (row[sx * 4] > 8 || row[sx * 4 + 1] > 8 || row[sx * 4 + 2] > 8) {
+                bars_black = false;
+                break;
+            }
+            const int rx = MENU_W - 1 - sx;
+            if (row[rx * 4] > 8 || row[rx * 4 + 1] > 8 || row[rx * 4 + 2] > 8) {
+                bars_black = false;
+                break;
+            }
+        }
+    }
+    if (bars_black) {
+        crop_x = (MENU_W - 725) / 2;
+        crop_w = 725;
+    }
+
+    const int dst_w = bars_black ? 240 : 288;
+    const int dst_h = bars_black ? 180 : 162;
+    std::vector<uint8_t> rgb((size_t)dst_w * dst_h * 3u);
+
+    /* Box-average downsample while flipping Y (glReadPixels is bottom-up, PNG is top-down). */
+    for (int dy = 0; dy < dst_h; ++dy) {
+        const int y0 = dy * MENU_H / dst_h;
+        int y1 = (dy + 1) * MENU_H / dst_h;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int dx = 0; dx < dst_w; ++dx) {
+            const int x0 = crop_x + dx * crop_w / dst_w;
+            int x1 = crop_x + (dx + 1) * crop_w / dst_w;
+            if (x1 <= x0) x1 = x0 + 1;
+            uint32_t rsum = 0, gsum = 0, bsum = 0, cnt = 0;
+            for (int sy = y0; sy < y1; ++sy) {
+                const int gl_y = (MENU_H - 1) - sy;
+                const uint8_t *row = &rgba[(size_t)gl_y * MENU_W * 4u];
+                for (int sx = x0; sx < x1; ++sx) {
+                    rsum += row[sx * 4 + 0];
+                    gsum += row[sx * 4 + 1];
+                    bsum += row[sx * 4 + 2];
+                    cnt++;
+                }
+            }
+            uint8_t *out = &rgb[((size_t)dy * dst_w + dx) * 3u];
+            out[0] = (uint8_t)(rsum / cnt);
+            out[1] = (uint8_t)(gsum / cnt);
+            out[2] = (uint8_t)(bsum / cnt);
+        }
+    }
+
+    VitaSaveStates_SaveThumbnailRGB(task->game_path, task->slot, rgb.data(), dst_w, dst_h);
 }
 
 static void pause_menu_task(void *arg)
@@ -3252,17 +3929,52 @@ static void pause_menu_task(void *arg)
 
     int selected = 0;
     int options_selected = 0;
+    bool options_global_mode = false;
     int save_states_selected = 0;
     const bool has_discs = task->discs && task->discs->count > 1;
-    const int item_count = has_discs ? 6 : 5;
+    const int item_count = has_discs ? 7 : 6;
     unsigned discs_selected = has_discs && task->discs->current < task->discs->count ?
         task->discs->current : 0;
     bool options_open = false;
     bool save_states_open = task->start_section == VITA_PAUSE_STATES;
     bool discs_open = has_discs && task->start_section == VITA_PAUSE_DISCS;
     uint32_t previous_buttons = 0;
+    bool previous_combo_down = true;
     bool combo_released = false;
-    const uint32_t combo = SCE_CTRL_START | SCE_CTRL_SELECT;
+    g_reset_options_confirm = false;
+
+    /* Save States preview cache */
+    bool slot_exists[10];
+    for (int s = 0; s < 10; ++s)
+        slot_exists[s] = VitaSaveStates_Exists(task->game_path, s);
+    int loaded_thumb_slot = -1;
+    GLuint thumb_tex = 0;
+    int thumb_w = 0, thumb_h = 0;
+    VitaSaveStateInfo slot_info;
+    memset(&slot_info, 0, sizeof(slot_info));
+    int delete_confirm_slot = -1;
+    char status_text[96] = "";
+    if (task->status_message && task->status_message[0])
+        snprintf(status_text, sizeof(status_text), "%s", task->status_message);
+
+    auto refresh_slot_preview = [&](bool force) {
+        const int cur = VitaSaveStates_GetSlot();
+        if (!force && cur == loaded_thumb_slot)
+            return;
+        if (thumb_tex != 0) {
+            glDeleteTextures(1, &thumb_tex);
+            thumb_tex = 0;
+            thumb_w = thumb_h = 0;
+        }
+        VitaSaveStates_GetInfo(task->game_path, cur, &slot_info);
+        slot_exists[cur] = slot_info.exists;
+        if (slot_info.exists && slot_info.has_thumbnail)
+            thumb_tex = load_png_texture(slot_info.thumb_path, 320, 240, &thumb_w, &thumb_h);
+        loaded_thumb_slot = cur;
+    };
+
+    if (save_states_open)
+        refresh_slot_preview(true);
 
     for (;;) {
         SceCtrlData pad;
@@ -3271,8 +3983,10 @@ static void pause_menu_task(void *arg)
             sceCtrlPeekBufferPositive(0, &pad, 1);
 
         const uint32_t pressed = pad.buttons & ~previous_buttons;
-        const bool combo_down = (pad.buttons & combo) == combo;
-        const bool previous_combo_down = (previous_buttons & combo) == combo;
+        const uint32_t combo = VitaSettings_GetMenuComboMask();
+        const bool touch_combo = VitaSettings_IsMenuComboTouch();
+        const bool combo_down = touch_combo ? pause_top_touch_held() :
+            (combo != 0 && (pad.buttons & combo) == combo);
 
         if (!combo_released) {
             if (!combo_down)
@@ -3281,52 +3995,99 @@ static void pause_menu_task(void *arg)
             task->result = 0;
             break;
         }
+        previous_combo_down = combo_down;
 
         if (options_open) {
-            const int option_count = selector_option_count();
+            const int option_count = selector_option_count(options_global_mode);
+            if (options_selected >= option_count && option_count > 0)
+                options_selected = option_count - 1;
+            if ((pressed & (SCE_CTRL_L1 | SCE_CTRL_LTRIGGER)) ||
+                (pressed & (SCE_CTRL_R1 | SCE_CTRL_RTRIGGER))) {
+                const char *cur_key = option_count > 0
+                    ? selector_visible_option(options_selected, options_global_mode).key : NULL;
+                g_reset_options_confirm = false;
+                options_global_mode = !options_global_mode;
+                options_selected = find_option_index_by_key(cur_key, options_global_mode);
+            }
             if (pressed & SCE_CTRL_UP) {
+                g_reset_options_confirm = false;
                 options_selected--;
                 if (options_selected < 0)
                     options_selected = option_count - 1;
             }
             if (pressed & SCE_CTRL_DOWN) {
+                g_reset_options_confirm = false;
                 options_selected++;
                 if (options_selected >= option_count)
                     options_selected = 0;
             }
             if (pressed & SCE_CTRL_LEFT)
-                adjust_selector_option(options_selected, -1);
+                adjust_selector_option(options_selected, -1, options_global_mode);
             if ((pressed & SCE_CTRL_RIGHT) || (pressed & SCE_CTRL_CROSS))
-                adjust_selector_option(options_selected, 1);
-            if ((pressed & SCE_CTRL_SQUARE) || (pressed & SCE_CTRL_TRIANGLE))
+                adjust_selector_option(options_selected, 1, options_global_mode);
+            if ((pressed & SCE_CTRL_SQUARE) || (pressed & SCE_CTRL_TRIANGLE) ||
+                (pressed & SCE_CTRL_CIRCLE)) {
+                g_reset_options_confirm = false;
                 options_open = false;
+            }
         } else if (save_states_open) {
-            if (pressed & SCE_CTRL_UP)
+            refresh_slot_preview(false);
+            if (pressed & SCE_CTRL_UP) {
+                delete_confirm_slot = -1;
                 save_states_selected = save_states_selected > 0 ? save_states_selected - 1 : 2;
-            if (pressed & SCE_CTRL_DOWN)
+            }
+            if (pressed & SCE_CTRL_DOWN) {
+                delete_confirm_slot = -1;
                 save_states_selected = save_states_selected < 2 ? save_states_selected + 1 : 0;
-            if (save_states_selected == 2) {
-                if (pressed & SCE_CTRL_LEFT)
-                    VitaSaveStates_SetSlot(VitaSaveStates_GetSlot() - 1);
-                if (pressed & SCE_CTRL_RIGHT)
-                    VitaSaveStates_SetSlot(VitaSaveStates_GetSlot() + 1);
+            }
+            if ((pressed & (SCE_CTRL_L1 | SCE_CTRL_LTRIGGER)) ||
+                (save_states_selected == 2 && (pressed & SCE_CTRL_LEFT))) {
+                delete_confirm_slot = -1;
+                status_text[0] = '\0';
+                VitaSaveStates_SetSlot(VitaSaveStates_GetSlot() - 1);
+                refresh_slot_preview(true);
+            }
+            if ((pressed & (SCE_CTRL_R1 | SCE_CTRL_RTRIGGER)) ||
+                (save_states_selected == 2 && (pressed & SCE_CTRL_RIGHT))) {
+                delete_confirm_slot = -1;
+                status_text[0] = '\0';
+                VitaSaveStates_SetSlot(VitaSaveStates_GetSlot() + 1);
+                refresh_slot_preview(true);
+            }
+            if (pressed & SCE_CTRL_SQUARE) {
+                const int cur = VitaSaveStates_GetSlot();
+                if (slot_info.exists) {
+                    if (delete_confirm_slot == cur) {
+                        VitaSaveStates_Delete(task->game_path, cur);
+                        delete_confirm_slot = -1;
+                        snprintf(status_text, sizeof(status_text), "Deleted Slot %d", cur);
+                        refresh_slot_preview(true);
+                    } else {
+                        delete_confirm_slot = cur;
+                    }
+                }
             }
             if (pressed & SCE_CTRL_CROSS) {
+                delete_confirm_slot = -1;
                 if (save_states_selected == 0) {
                     task->result = VITA_PAUSE_SAVE_STATE;
                     break;
                 }
                 if (save_states_selected == 1) {
-                    if (VitaSaveStates_Exists(task->game_path, VitaSaveStates_GetSlot())) {
+                    if (slot_info.exists) {
                         task->result = VITA_PAUSE_LOAD_STATE;
                         break;
                     }
                 } else if (save_states_selected == 2) {
+                    status_text[0] = '\0';
                     VitaSaveStates_SetSlot(VitaSaveStates_GetSlot() + 1);
+                    refresh_slot_preview(true);
                 }
             }
-            if ((pressed & SCE_CTRL_SQUARE) || (pressed & SCE_CTRL_TRIANGLE))
+            if ((pressed & SCE_CTRL_TRIANGLE) || (pressed & SCE_CTRL_CIRCLE)) {
+                delete_confirm_slot = -1;
                 save_states_open = false;
+            }
         } else if (discs_open) {
             if (pressed & SCE_CTRL_UP)
                 discs_selected = discs_selected > 0 ? discs_selected - 1 : task->discs->count - 1;
@@ -3337,30 +4098,41 @@ static void pause_menu_task(void *arg)
                 task->result = VITA_PAUSE_CHANGE_DISC;
                 break;
             }
-            if ((pressed & SCE_CTRL_SQUARE) || (pressed & SCE_CTRL_TRIANGLE))
+            if ((pressed & SCE_CTRL_SQUARE) || (pressed & SCE_CTRL_TRIANGLE) ||
+                (pressed & SCE_CTRL_CIRCLE))
                 discs_open = false;
         } else {
             if (pressed & SCE_CTRL_UP)
                 selected = selected > 0 ? selected - 1 : item_count - 1;
             if (pressed & SCE_CTRL_DOWN)
                 selected = selected + 1 < item_count ? selected + 1 : 0;
+            const int logical = selected + (!has_discs && selected > 2 ? 1 : 0);
+            if (logical == 1 && ((pressed & SCE_CTRL_LEFT) || (pressed & SCE_CTRL_RIGHT)))
+                VitaFastForward_SetEnabled(!VitaFastForward_IsEnabled());
             if (pressed & SCE_CTRL_CROSS) {
-                if (selected == 0) {
+                if (logical == 0) {
                     task->result = VITA_PAUSE_RESUME;
                     break;
-                } else if (selected == 1) {
+                } else if (logical == 1) {
+                    VitaFastForward_SetEnabled(!VitaFastForward_IsEnabled());
+                } else if (logical == 2) {
                     task->result = VITA_PAUSE_RESTART;
                     break;
-                } else if (has_discs && selected == 2) {
+                } else if (logical == 3) {
                     discs_open = true;
-                } else if (selected == (has_discs ? 3 : 2)) {
+                } else if (logical == 4) {
                     save_states_open = true;
-                } else if (selected == (has_discs ? 4 : 3)) {
+                    refresh_slot_preview(true);
+                } else if (logical == 5) {
                     options_open = true;
                 } else {
                     task->result = VITA_PAUSE_CLOSE_GAME;
                     break;
                 }
+            }
+            if (pressed & SCE_CTRL_CIRCLE) {
+                task->result = VITA_PAUSE_RESUME;
+                break;
             }
         }
         previous_buttons = pad.buttons;
@@ -3371,9 +4143,11 @@ static void pause_menu_task(void *arg)
         restore_ui_state();
         ImGui_ImplVitaGL_NewFrame();
         if (options_open)
-            draw_selector_options(options_selected, NULL);
+            draw_selector_options(options_selected, NULL, options_global_mode, true);
         else if (save_states_open)
-            draw_save_states_menu(save_states_selected, task->game_path);
+            draw_save_states_menu(save_states_selected, task->game_path, task->discs,
+                slot_exists, slot_info, thumb_tex, thumb_w, thumb_h,
+                delete_confirm_slot, status_text);
         else if (discs_open)
             draw_disc_menu(discs_selected, task->discs);
         else
@@ -3386,6 +4160,8 @@ static void pause_menu_task(void *arg)
     }
 
     glFinish();
+    if (thumb_tex != 0)
+        glDeleteTextures(1, &thumb_tex);
     destroy_imgui_program();
     ImGui_ImplVitaGL_Shutdown();
     ImGui::DestroyContext();
@@ -3464,13 +4240,31 @@ static void selector_task(void *arg)
 
     int selected = 0;
     std::vector<unsigned> selected_discs(roms.size(), 0);
-    float carousel_position = 0.0f;
+    LastPlayedState last_played;
+    if (load_last_played(last_played)) {
+        const std::string last_norm = normalized_disc_path(last_played.last_path);
+        for (size_t i = 0; i < roms.size(); ++i) {
+            const std::string key = normalized_disc_path(roms[i].path);
+            const unsigned disc_count = rom_disc_count(roms[i]);
+            if (disc_count > 1) {
+                std::map<std::string, unsigned>::const_iterator it = last_played.game_discs.find(key);
+                if (it != last_played.game_discs.end() && it->second < disc_count)
+                    selected_discs[i] = it->second;
+            }
+            if (!last_norm.empty() && key == last_norm)
+                selected = (int)i;
+        }
+    }
+    float carousel_position = (float)selected;
+    int last_loaded_game_idx = -1;
+    unsigned last_loaded_disc_idx = 0xFFFFFFFFu;
     float manual_yaw = 0.0f;
     float manual_pitch = 0.0f;
     float repeat_hold = 0.0f;
     float repeat_time = 0.0f;
     int repeat_dir = 0;
     bool options_open = false;
+    bool options_global_mode = false;
     int options_selected = 0;
     bool folders_open = false;
     bool folder_browser_open = false;
@@ -3507,10 +4301,19 @@ static void selector_task(void *arg)
         selected = 0;
         for (size_t i = 0; i < roms.size(); ++i) {
             roms[i].cover_path = resolve_rom_cover(roms[i], covers);
+            const unsigned disc_count = rom_disc_count(roms[i]);
+            if (disc_count > 1) {
+                const std::string key = normalized_disc_path(roms[i].path);
+                std::map<std::string, unsigned>::const_iterator it = last_played.game_discs.find(key);
+                if (it != last_played.game_discs.end() && it->second < disc_count)
+                    selected_discs[i] = it->second;
+            }
             if (roms[i].path == wanted)
                 selected = (int)i;
         }
         carousel_position = (float)selected;
+        last_loaded_game_idx = -1;
+        last_loaded_disc_idx = 0xFFFFFFFFu;
         manual_yaw = manual_pitch = 0.0f;
     };
 
@@ -3644,24 +4447,41 @@ static void selector_task(void *arg)
                 }
             }
         } else if (!launch_pending && !launching && options_open) {
-            const int option_count = selector_option_count();
+            const bool has_game = !roms.empty();
+            if (!has_game)
+                options_global_mode = true;
+            const int option_count = selector_option_count(options_global_mode);
+            if (options_selected >= option_count && option_count > 0)
+                options_selected = option_count - 1;
+            if (has_game && ((pressed & (SCE_CTRL_L1 | SCE_CTRL_LTRIGGER)) ||
+                             (pressed & (SCE_CTRL_R1 | SCE_CTRL_RTRIGGER)))) {
+                const char *cur_key = option_count > 0
+                    ? selector_visible_option(options_selected, options_global_mode).key : NULL;
+                g_reset_options_confirm = false;
+                options_global_mode = !options_global_mode;
+                options_selected = find_option_index_by_key(cur_key, options_global_mode);
+            }
             if (pressed & SCE_CTRL_UP) {
+                g_reset_options_confirm = false;
                 options_selected--;
                 if (options_selected < 0)
                     options_selected = option_count - 1;
             }
             if (pressed & SCE_CTRL_DOWN) {
+                g_reset_options_confirm = false;
                 options_selected++;
                 if (options_selected >= option_count)
                     options_selected = 0;
             }
             if (pressed & SCE_CTRL_LEFT)
-                adjust_selector_option(options_selected, -1);
+                adjust_selector_option(options_selected, -1, options_global_mode);
             if ((pressed & SCE_CTRL_RIGHT) || (pressed & SCE_CTRL_CROSS))
-                adjust_selector_option(options_selected, 1);
+                adjust_selector_option(options_selected, 1, options_global_mode);
             if ((pressed & SCE_CTRL_SQUARE) || (pressed & SCE_CTRL_TRIANGLE) ||
-                (pressed & SCE_CTRL_CIRCLE) || (pressed & SCE_CTRL_START))
+                (pressed & SCE_CTRL_CIRCLE) || (pressed & SCE_CTRL_START)) {
+                g_reset_options_confirm = false;
                 options_open = false;
+            }
         } else if (!launch_pending && !launching && !roms.empty()) {
             int held_dir = 0;
             const uint32_t prev_mask = SCE_CTRL_LEFT;
@@ -3754,6 +4574,11 @@ static void selector_task(void *arg)
                 task->boot_disc->index = disc;
                 snprintf(task->boot_disc->path, sizeof(task->boot_disc->path),
                     "%s", image_path.c_str());
+                last_played.last_path = rom.path;
+                last_played.last_disc = disc;
+                if (rom_disc_count(rom) > 1)
+                    last_played.game_discs[normalized_disc_path(rom.path)] = disc;
+                save_last_played(last_played);
                 task->result = 1;
                 launch_pending = true;
             }
@@ -3794,27 +4619,51 @@ static void selector_task(void *arg)
                 folders_open = true;
                 folders_selected = 0;
                 folders_feedback.clear();
-            } else if ((pressed & SCE_CTRL_START) && !roms.empty()) {
-                if (VitaSettings_BeginGame(roms[selected].path.c_str()) == 0) {
-                    options_selected = 0;
-                    options_open = true;
+            } else if (pressed & SCE_CTRL_START) {
+                if (!roms.empty()) {
+                    if (VitaSettings_BeginGame(roms[selected].path.c_str()) == 0) {
+                        options_selected = 0;
+                        options_global_mode = false;
+                        options_open = true;
+                    } else {
+                        feedback = "Could not load the game's configuration file.";
+                        feedback_time = 4.0f;
+                    }
                 } else {
-                    feedback = "Could not create the game's configuration file.";
-                    feedback_time = 4.0f;
+                    options_selected = 0;
+                    options_global_mode = true;
+                    options_open = true;
                 }
             } else if (pressed & SCE_CTRL_CIRCLE)
                 break;
         }
 
         if (!roms.empty() && !launching) {
+            const unsigned cur_disc = selected < (int)selected_discs.size() ? selected_discs[selected] : 0;
             const unsigned revision = VitaSettings_GetRevision();
-            if (VitaSettings_SelectGame(roms[selected].path.c_str()) == 0 &&
-                revision != VitaSettings_GetRevision()) {
+            const bool sel_ok = VitaSettings_SelectGame(roms[selected].path.c_str()) == 0;
+            if (sel_ok && (revision != VitaSettings_GetRevision() ||
+                           selected != last_loaded_game_idx ||
+                           cur_disc != last_loaded_disc_idx)) {
                 apply_aspect_setting();
                 apply_resolution_setting();
-                char serial_buf[32] = "";
-                VitaRomSelector_GetDiscSerial(roms[selected].path.c_str(), serial_buf, sizeof(serial_buf));
-                VitaCheats_LoadForGame(roms[selected].path.c_str(), serial_buf);
+                std::string active_serial;
+                if (cur_disc < roms[selected].disc_serials.size() &&
+                    !roms[selected].disc_serials[cur_disc].empty()) {
+                    active_serial = roms[selected].disc_serials[cur_disc];
+                } else if (!roms[selected].disc_serial.empty()) {
+                    active_serial = roms[selected].disc_serial;
+                } else {
+                    char serial_buf[32] = "";
+                    const char *disc_path = cur_disc < roms[selected].disc_members.size()
+                        ? roms[selected].disc_members[cur_disc].c_str()
+                        : roms[selected].path.c_str();
+                    VitaRomSelector_GetDiscSerial(disc_path, serial_buf, sizeof(serial_buf));
+                    active_serial = serial_buf;
+                }
+                VitaCheats_LoadForGame(roms[selected].path.c_str(), active_serial.c_str());
+                last_loaded_game_idx = selected;
+                last_loaded_disc_idx = cur_disc;
             }
         }
 
@@ -3887,8 +4736,15 @@ static void selector_task(void *arg)
                     if (x - radius > 588.0f || x + radius < -5.0f)
                         continue;
                     GLuint cover = 0;
-                    if (is_selected || abs_distance <= 2.1f)
-                        cover = get_cover_texture(roms[index].cover_path);
+                    if (is_selected || abs_distance <= 2.1f) {
+                        std::string cover_path = roms[index].cover_path;
+                        if (index < (int)selected_discs.size() &&
+                            selected_discs[index] < roms[index].disc_cover_paths.size() &&
+                            !roms[index].disc_cover_paths[selected_discs[index]].empty()) {
+                            cover_path = roms[index].disc_cover_paths[selected_discs[index]];
+                        }
+                        cover = get_cover_texture(cover_path);
+                    }
 
                     if (is_selected)
                         glClear(GL_DEPTH_BUFFER_BIT);
@@ -3907,7 +4763,8 @@ static void selector_task(void *arg)
                 folder_browser_open, browser_path, browser_children, folders_feedback);
         else if (options_open)
             draw_selector_options(options_selected,
-                roms.empty() ? NULL : roms[selected].title.c_str());
+                roms.empty() ? NULL : roms[selected].title.c_str(),
+                options_global_mode, !roms.empty());
         else
             draw_text_overlay(roms, selected, marked, carousel_position, idle_time, feedback,
                 roms.empty() ? 0 : selected_discs[selected]);
@@ -3955,16 +4812,26 @@ extern "C" int VitaRomSelector_Run(char *out_path, size_t out_size,
 }
 
 extern "C" int VitaPauseMenu_Run(const char *game_path, int start_section,
-    const VitaDiscInfo *discs, unsigned *disc_selection)
+    const VitaDiscInfo *discs, unsigned *disc_selection,
+    const char *status_message)
 {
     PauseMenuTask task;
     task.game_path = game_path;
     task.discs = discs;
     task.start_section = start_section;
     task.disc_selection = discs ? discs->current : 0;
+    task.status_message = status_message;
     task.result = VITA_PAUSE_RESUME;
     NativeGpu_RunBackendTaskSync(pause_menu_task, &task);
     if (disc_selection)
         *disc_selection = task.disc_selection;
     return task.result;
+}
+
+extern "C" void VitaPauseMenu_CaptureStateThumbnail(const char *game_path, int slot)
+{
+    ThumbnailCaptureTask task;
+    task.game_path = game_path;
+    task.slot = slot;
+    NativeGpu_RunBackendTaskSync(capture_state_thumbnail_task, &task);
 }

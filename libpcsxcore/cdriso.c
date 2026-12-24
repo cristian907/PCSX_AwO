@@ -1907,3 +1907,236 @@ clear_return:
 		memset(buffer, 0, CD_FRAMESIZE_RAW);
 	return ret_clear;
 }
+
+#ifdef VITA
+#ifdef HAVE_CHD
+static uint32_t vita_chd_read_le32(const unsigned char *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+		((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int vita_chd_read_frame(chd_file *chd, const chd_header *header,
+	unsigned char *hunk_buf, uint32_t *cached_hunk,
+	uint32_t sectors_per_hunk, uint32_t sector, const unsigned char **frame_out)
+{
+	const uint32_t frame_size = CD_FRAMESIZE_RAW + SUB_FRAMESIZE;
+	const uint32_t hunk = sector / sectors_per_hunk;
+	const uint32_t sector_in_hunk = sector % sectors_per_hunk;
+
+	if (hunk >= header->totalhunks)
+		return 0;
+	if (*cached_hunk != hunk) {
+		if (chd_read(chd, hunk, hunk_buf) != CHDERR_NONE)
+			return 0;
+		*cached_hunk = hunk;
+	}
+	*frame_out = hunk_buf + sector_in_hunk * frame_size;
+	return 1;
+}
+
+static int vita_chd_detect_user_offset(const unsigned char *frame)
+{
+	static const unsigned char sync[12] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00
+	};
+	if (memcmp(frame, sync, sizeof(sync)) == 0)
+		return frame[15] == 2 ? 24 : 16;
+	if (frame[0] == 1 && memcmp(frame + 1, "CD001", 5) == 0)
+		return 0;
+	if (frame[8] == 1 && memcmp(frame + 9, "CD001", 5) == 0)
+		return 8;
+	return -1;
+}
+
+static void vita_chd_copy_iso_text(const unsigned char *p, size_t len,
+	char *out, size_t out_size)
+{
+	size_t begin = 0, end = len, copy_len;
+	if (!out || out_size == 0)
+		return;
+	out[0] = '\0';
+	while (begin < end && p[begin] == ' ')
+		++begin;
+	while (end > begin && (p[end - 1] == ' ' || p[end - 1] == '\0'))
+		--end;
+	copy_len = end - begin;
+	if (copy_len >= out_size)
+		copy_len = out_size - 1;
+	memcpy(out, p + begin, copy_len);
+	out[copy_len] = '\0';
+}
+
+static void vita_chd_parse_serial_from_cnf(const unsigned char *data, size_t size,
+	char *serial_out, size_t serial_size)
+{
+	size_t i;
+	if (!serial_out || serial_size == 0)
+		return;
+	serial_out[0] = '\0';
+
+	for (i = 0; i + 6 < size; ++i) {
+		size_t pos, begin, out_len = 0;
+		char buf[16];
+
+		if (!((data[i] == 'c' || data[i] == 'C') &&
+		      (data[i + 1] == 'd' || data[i + 1] == 'D') &&
+		      (data[i + 2] == 'r' || data[i + 2] == 'R') &&
+		      (data[i + 3] == 'o' || data[i + 3] == 'O') &&
+		      (data[i + 4] == 'm' || data[i + 4] == 'M')))
+			continue;
+
+		pos = i + 5;
+		while (pos < size && pos < i + 12 && data[pos] != ':')
+			++pos;
+		if (pos >= size || data[pos] != ':')
+			continue;
+		++pos;
+		while (pos < size && (data[pos] == '\\' || data[pos] == '/' ||
+		                      data[pos] == ' ' || data[pos] == '\t'))
+			++pos;
+
+		begin = pos;
+		while (pos < size && pos < begin + 32 && data[pos] != ';' &&
+		       data[pos] != '\r' && data[pos] != '\n')
+			++pos;
+
+		for (size_t k = begin; k < pos && out_len < 9; ++k) {
+			char c = (char)data[k];
+			if (c >= 'a' && c <= 'z')
+				c = (char)(c - ('a' - 'A'));
+			if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+				buf[out_len++] = c;
+		}
+		buf[out_len] = '\0';
+		if (out_len >= 8) {
+			snprintf(serial_out, serial_size, "%s", buf);
+			return;
+		}
+	}
+}
+
+int VitaChd_ReadDiscMetadata(const char *path, char *serial_out, size_t serial_size,
+	char *volume_out, size_t volume_size)
+{
+	chd_file *chd = NULL;
+	const chd_header *header;
+	unsigned char *hunk_buf = NULL;
+	const unsigned char *frame = NULL;
+	const unsigned char *sector;
+	uint32_t cached_hunk = (uint32_t)-1;
+	uint32_t sectors_per_hunk;
+	uint32_t pregap = 0;
+	uint32_t base_sector = 0;
+	int user_offset = -1;
+	uint32_t root_lba, root_size, root_sectors, cnf_lba = 0, s;
+	int ok = 0;
+
+	if (serial_out && serial_size > 0)
+		serial_out[0] = '\0';
+	if (volume_out && volume_size > 0)
+		volume_out[0] = '\0';
+	if (!path || !path[0])
+		return 0;
+
+	if (chd_open(path, CHD_OPEN_READ, NULL, &chd) != CHDERR_NONE || !chd)
+		return 0;
+
+	header = chd_get_header(chd);
+	if (!header || header->hunkbytes == 0)
+		goto cleanup;
+
+	sectors_per_hunk = header->hunkbytes / (CD_FRAMESIZE_RAW + SUB_FRAMESIZE);
+	if (sectors_per_hunk == 0)
+		goto cleanup;
+
+	{
+		char meta[256];
+		uint32_t meta_size = 0;
+		uint32_t track = 0, frames = 0, postgap = 0;
+		char type[64] = {0}, subtype[32] = {0}, pgtype[32] = {0}, pgsub[32] = {0};
+		if (chd_get_metadata(chd, CDROM_TRACK_METADATA2_TAG, 0, meta, sizeof(meta) - 1, &meta_size, NULL, NULL) == CHDERR_NONE) {
+			meta[meta_size < sizeof(meta) ? meta_size : sizeof(meta) - 1] = '\0';
+			sscanf(meta, CDROM_TRACK_METADATA2_FORMAT, &track, type, subtype, &frames, &pregap, pgtype, pgsub, &postgap);
+		}
+	}
+
+	hunk_buf = (unsigned char *)malloc(header->hunkbytes);
+	if (!hunk_buf)
+		goto cleanup;
+
+	base_sector = pregap;
+	if (!vita_chd_read_frame(chd, header, hunk_buf, &cached_hunk, sectors_per_hunk, base_sector + 16, &frame))
+		goto cleanup;
+	user_offset = vita_chd_detect_user_offset(frame);
+	if (user_offset < 0 || frame[user_offset] != 1 || memcmp(frame + user_offset + 1, "CD001", 5) != 0) {
+		if (base_sector != 0) {
+			base_sector = 0;
+			if (!vita_chd_read_frame(chd, header, hunk_buf, &cached_hunk, sectors_per_hunk, 16, &frame))
+				goto cleanup;
+			user_offset = vita_chd_detect_user_offset(frame);
+		}
+	}
+	if (user_offset < 0 || frame[user_offset] != 1 || memcmp(frame + user_offset + 1, "CD001", 5) != 0)
+		goto cleanup;
+
+	sector = frame + user_offset;
+	if (volume_out && volume_size > 0)
+		vita_chd_copy_iso_text(sector + 40, 32, volume_out, volume_size);
+
+	if (sector[156] < 34)
+		goto cleanup;
+	root_lba = vita_chd_read_le32(sector + 156 + 2);
+	root_size = vita_chd_read_le32(sector + 156 + 10);
+	root_sectors = (root_size + 2047u) / 2048u;
+	if (root_sectors > 64u)
+		root_sectors = 64u;
+
+	for (s = 0; s < root_sectors && !cnf_lba; ++s) {
+		size_t pos = 0;
+		if (!vita_chd_read_frame(chd, header, hunk_buf, &cached_hunk, sectors_per_hunk, base_sector + root_lba + s, &frame))
+			break;
+		sector = frame + user_offset;
+		while (pos + 34 <= 2048) {
+			unsigned record_len = sector[pos];
+			unsigned name_len;
+			if (!record_len || pos + record_len > 2048 || record_len < 34)
+				break;
+			name_len = sector[pos + 32];
+			if (33u + name_len <= record_len && (name_len == 10 || name_len == 12)) {
+				char name[16];
+				memcpy(name, sector + pos + 33, name_len);
+				name[name_len] = '\0';
+				if (strcasecmp(name, "SYSTEM.CNF;1") == 0 || strcasecmp(name, "SYSTEM.CNF") == 0) {
+					cnf_lba = vita_chd_read_le32(sector + pos + 2);
+					break;
+				}
+			}
+			pos += record_len;
+		}
+	}
+
+	if (cnf_lba && vita_chd_read_frame(chd, header, hunk_buf, &cached_hunk, sectors_per_hunk, base_sector + cnf_lba, &frame)) {
+		sector = frame + user_offset;
+		vita_chd_parse_serial_from_cnf(sector, 2048, serial_out, serial_size);
+	}
+	ok = (serial_out && serial_out[0] != '\0') || (volume_out && volume_out[0] != '\0');
+
+cleanup:
+	free(hunk_buf);
+	chd_close(chd);
+	return ok;
+}
+#else
+int VitaChd_ReadDiscMetadata(const char *path, char *serial_out, size_t serial_size,
+	char *volume_out, size_t volume_size)
+{
+	(void)path;
+	if (serial_out && serial_size > 0)
+		serial_out[0] = '\0';
+	if (volume_out && volume_size > 0)
+		volume_out[0] = '\0';
+	return 0;
+}
+#endif
+#endif
